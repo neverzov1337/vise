@@ -19,6 +19,7 @@ import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { SqueezerView } from "./components/SqueezerView";
 import {
+  applyWorkspaceChange,
   checkHealthUrl,
   discoverLocalModels,
   downloadLlamaCppVulkan,
@@ -44,6 +45,7 @@ import {
   pickExeFile,
   pickGgufFile,
   pickProjectFolder,
+  previewWorkspaceChange,
   proxyChatStream,
   readProjectFile,
   requestAttention,
@@ -98,6 +100,7 @@ import {
   type McpServerConfig,
   type McpToolDescriptor,
   type ModelSpec,
+  type PendingToolApproval,
   type TelemetrySample,
   type ThemeMode,
   type ToolCallRecord,
@@ -241,6 +244,8 @@ export default function App() {
   const healthFailStreakRef = useRef(0);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [draftsByChat, setDraftsByChat] = useState<Record<string, string>>({});
+  const [pendingApproval, setPendingApproval] = useState<PendingToolApproval | null>(null);
+  const approvalResolverRef = useRef<((allow: boolean) => void) | null>(null);
 
   useEffect(() => { serverRunningRef.current = serverRunning; }, [serverRunning]);
   useEffect(() => { serverStartingRef.current = serverStarting; }, [serverStarting]);
@@ -1037,6 +1042,31 @@ export default function App() {
     );
   };
 
+  const requestFileApproval = useCallback(
+    (preview: {
+      action: "write" | "edit" | "move";
+      relPath: string;
+      toRelPath?: string | null;
+      added: number;
+      removed: number;
+      diffLines: string[];
+    }): Promise<boolean> =>
+      new Promise((resolve) => {
+        const finish = (allow: boolean) => {
+          approvalResolverRef.current = null;
+          setPendingApproval(null);
+          resolve(allow);
+        };
+        approvalResolverRef.current = finish;
+        setPendingApproval({
+          id: makeId("appr"),
+          ...preview,
+          onDecision: finish,
+        });
+      }),
+    []
+  );
+
   const buildActiveTools = useCallback(() => {
     const defs: Array<{ type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }> = [];
     if (!settings.agentToolsEnabled) return defs;
@@ -1076,6 +1106,52 @@ export default function App() {
               required: ["query"],
             },
           },
+        },
+        {
+          type: "function",
+          function: {
+            name: "write_file",
+            description: "Create or overwrite a file inside the linked project folder. User approves diff first.",
+            parameters: {
+              type: "object",
+              properties: {
+                path: { type: "string", description: "Relative path inside project folder" },
+                content: { type: "string", description: "Full file content" },
+              },
+              required: ["path", "content"],
+            },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "edit_file",
+            description: "Replace an exact text snippet inside an existing project file. User approves diff first.",
+            parameters: {
+              type: "object",
+              properties: {
+                path: { type: "string", description: "Relative path inside project folder" },
+                target: { type: "string", description: "Exact existing text to replace" },
+                replacement: { type: "string", description: "Replacement text" },
+              },
+              required: ["path", "target", "replacement"],
+            },
+          },
+        },
+        {
+          type: "function",
+          function: {
+            name: "move_file",
+            description: "Move or rename a file inside the linked project folder. User approves first.",
+            parameters: {
+              type: "object",
+              properties: {
+                from: { type: "string", description: "Source relative path" },
+                to: { type: "string", description: "Destination relative path" },
+              },
+              required: ["from", "to"],
+            },
+          },
         }
       );
     }
@@ -1093,7 +1169,19 @@ export default function App() {
   }, [settings.agentToolsEnabled, activeProject.rootPath, externalTools]);
 
   const executeToolCall = useCallback(
-    async (name: string, rawArgs: string): Promise<{ ok: boolean; output: string }> => {
+    async (
+      name: string,
+      rawArgs: string
+    ): Promise<{
+      ok: boolean;
+      output: string;
+      action?: "write" | "edit" | "move";
+      relPath?: string;
+      toRelPath?: string | null;
+      added?: number;
+      removed?: number;
+      diffLines?: string[];
+    }> => {
       let parsed: Record<string, unknown> = {};
       try {
         parsed = rawArgs.trim() ? JSON.parse(rawArgs) : {};
@@ -1123,6 +1211,78 @@ export default function App() {
         const hits = await searchProjectText(activeProject.rootPath, q, 30);
         return { ok: true, output: JSON.stringify(hits, null, 2) };
       }
+      if ((name === "write_file" || name === "edit_file" || name === "move_file") && activeProject.rootPath) {
+        const action: "write" | "edit" | "move" =
+          name === "write_file" ? "write" : name === "edit_file" ? "edit" : "move";
+        const pathArg =
+          action === "move"
+            ? typeof parsed.from === "string"
+              ? parsed.from
+              : typeof parsed.path === "string"
+                ? parsed.path
+                : ""
+            : typeof parsed.path === "string"
+              ? parsed.path
+              : "";
+        const contentArg = typeof parsed.content === "string" ? parsed.content : null;
+        const targetArg = typeof parsed.target === "string" ? parsed.target : null;
+        const replacementArg = typeof parsed.replacement === "string" ? parsed.replacement : null;
+        const toArg =
+          typeof parsed.to === "string"
+            ? parsed.to
+            : typeof parsed.destination === "string"
+              ? parsed.destination
+              : null;
+        try {
+          const preview = await previewWorkspaceChange({
+            rootPath: activeProject.rootPath,
+            action,
+            path: pathArg,
+            content: contentArg,
+            target: targetArg,
+            replacement: replacementArg,
+            toPath: toArg,
+          });
+          const allowed = await requestFileApproval(preview);
+          if (!allowed) {
+            return {
+              ok: false,
+              output: `User denied ${action} on ${preview.relPath}.`,
+              action: preview.action,
+              relPath: preview.relPath,
+              toRelPath: preview.toRelPath,
+              added: preview.added,
+              removed: preview.removed,
+              diffLines: preview.diffLines,
+            };
+          }
+          const applied = await applyWorkspaceChange({
+            rootPath: activeProject.rootPath,
+            action,
+            path: pathArg,
+            content: contentArg,
+            target: targetArg,
+            replacement: replacementArg,
+            toPath: toArg,
+          });
+          const summary =
+            action === "move"
+              ? `Moved ${applied.relPath} -> ${applied.toRelPath ?? ""}`
+              : `Updated ${applied.relPath} (+${applied.added} -${applied.removed})`;
+          return {
+            ok: true,
+            output: summary,
+            action: applied.action,
+            relPath: applied.relPath,
+            toRelPath: applied.toRelPath,
+            added: applied.added,
+            removed: applied.removed,
+            diffLines: applied.diffLines,
+          };
+        } catch (e) {
+          return { ok: false, output: String(e) };
+        }
+      }
       for (const entry of externalTools) {
         const fullName = `mcp__${entry.server.name.replace(/[^a-zA-Z0-9_]/g, "_")}__${entry.tool.name}`;
         if (name === fullName) {
@@ -1132,7 +1292,7 @@ export default function App() {
       }
       return { ok: false, output: `Unknown tool: ${name}` };
     },
-    [activeProject.rootPath, externalTools]
+    [activeProject.rootPath, externalTools, requestFileApproval]
   );
 
   const streamCompletion = async (projectId: string, chatId: string, promptMessages: ChatMessage[]) => {
@@ -1342,6 +1502,12 @@ export default function App() {
             arguments: call.args || "{}",
             result: outcome.output,
             ok: outcome.ok,
+            action: outcome.action,
+            relPath: outcome.relPath,
+            toRelPath: outcome.toRelPath,
+            added: outcome.added,
+            removed: outcome.removed,
+            diffLines: outcome.diffLines,
           });
           apiMessages.push({
             role: "tool",
@@ -1597,7 +1763,7 @@ export default function App() {
   }, [projects]);
 
   const enabledMcpCount = (settings.mcpServers ?? []).filter((s) => s.enabled && s.command.trim()).length;
-  const activeToolCount = (activeProject.rootPath ? 3 : 0) + externalTools.length;
+  const activeToolCount = (activeProject.rootPath ? 6 : 0) + externalTools.length;
 
   const paletteActions = useMemo<PaletteAction[]>(
     () => [
@@ -1876,7 +2042,7 @@ export default function App() {
                 } else if (enabledMcpCount > 0 && externalTools.length === 0) {
                   showToast(
                     activeProject.rootPath
-                      ? `Agent tools enabled (3 workspace + loading ${enabledMcpCount} MCP)`
+                      ? `Agent tools enabled (6 workspace + loading ${enabledMcpCount} MCP)`
                       : `Agent tools enabled (loading ${enabledMcpCount} MCP server${enabledMcpCount === 1 ? "" : "s"})`
                   );
                 } else {
@@ -1886,7 +2052,10 @@ export default function App() {
               onSearchProjectFiles={handleSearchProjectFiles}
               onAttachProjectFile={handleAttachProjectFile}
               onSend={handleSend}
-              onStop={() => abortRef.current?.abort()}
+              onStop={() => {
+                approvalResolverRef.current?.(false);
+                abortRef.current?.abort();
+              }}
               onRegenerate={handleRegenerate}
               onEditUserMessage={handleEditUserMessage}
               onSelectModel={(m) => handleSelectModel(m, false)}
@@ -1910,6 +2079,7 @@ export default function App() {
                   prev[activeChat.id] === text ? prev : { ...prev, [activeChat.id]: text }
                 )
               }
+              pendingApproval={pendingApproval}
             />
           )}
 

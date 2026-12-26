@@ -4,7 +4,7 @@ pub mod hardware;
 pub mod mcp;
 
 use engine::{
-    BenchResult, ChatAttachment, ChatStreamMap, ChildProcesses, FitParamsResult,
+    BenchResult, ChatAttachment, ChatStreamMap, ChildProcesses, FileChangePreview, FitParamsResult,
     MagnitudeModelEntry, McpServerConfig, ProjectFileEntry, UserSettings, WorkspaceSearchHit,
 };
 use gguf::{LlmfitResponse, ModelSpec};
@@ -106,6 +106,50 @@ fn list_project_files(root_path: String, query: Option<String>) -> Vec<ProjectFi
 #[tauri::command]
 fn read_project_file(root_path: String, file_path: String) -> Result<ChatAttachment, String> {
     engine::read_project_file_safe(&PathBuf::from(root_path), &PathBuf::from(file_path))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn preview_workspace_change(
+    root_path: String,
+    action: String,
+    path: String,
+    content: Option<String>,
+    target: Option<String>,
+    replacement: Option<String>,
+    to_path: Option<String>,
+) -> Result<FileChangePreview, String> {
+    engine::preview_workspace_change(
+        &PathBuf::from(root_path),
+        &action,
+        &path,
+        content.as_deref(),
+        target.as_deref(),
+        replacement.as_deref(),
+        to_path.as_deref(),
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn apply_workspace_change(
+    root_path: String,
+    action: String,
+    path: String,
+    content: Option<String>,
+    target: Option<String>,
+    replacement: Option<String>,
+    to_path: Option<String>,
+) -> Result<FileChangePreview, String> {
+    engine::apply_workspace_change(
+        &PathBuf::from(root_path),
+        &action,
+        &path,
+        content.as_deref(),
+        target.as_deref(),
+        replacement.as_deref(),
+        to_path.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -399,6 +443,8 @@ pub fn run() {
             pick_project_folder,
             list_project_files,
             read_project_file,
+            preview_workspace_change,
+            apply_workspace_change,
             search_project_text,
             open_project_folder,
             pick_attachment_file,

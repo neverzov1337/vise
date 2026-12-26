@@ -141,6 +141,18 @@ pub struct WorkspaceSearchHit {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FileChangePreview {
+    pub action: String,
+    pub rel_path: String,
+    pub to_rel_path: Option<String>,
+    pub added: usize,
+    pub removed: usize,
+    pub diff_lines: Vec<String>,
+    pub is_new_file: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DownloadProgress {
     pub phase: String,
     pub asset_name: String,
@@ -319,6 +331,315 @@ pub fn read_project_file_safe(root: &Path, file_path: &Path) -> Result<ChatAttac
         return Err("File is outside the selected project folder.".to_string());
     }
     read_attachment(&canon_file)
+}
+
+fn resolve_safe_project_target(root: &Path, raw_path: &str) -> Result<(PathBuf, PathBuf, String), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Path cannot be empty.".to_string());
+    }
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("Invalid project folder: {e}"))?;
+    let candidate = {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            canon_root.join(trimmed.replace('/', std::path::MAIN_SEPARATOR_STR))
+        }
+    };
+    if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Parent directory traversal (..) is not allowed.".to_string());
+    }
+    // Canonicalize the nearest existing ancestor so new files cannot escape via symlinks.
+    let mut existing = candidate.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|s| s.to_os_string()) else {
+            return Err("Invalid target path.".to_string());
+        };
+        tail.push(name);
+        if !existing.pop() {
+            return Err("Invalid target path.".to_string());
+        }
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .map_err(|e| format!("Invalid target path: {e}"))?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if !resolved.starts_with(&canon_root) {
+        return Err("Target path is outside the selected project folder.".to_string());
+    }
+    let rel = resolved
+        .strip_prefix(&canon_root)
+        .map_err(|_| "Target path is outside the selected project folder.".to_string())?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel.is_empty() {
+        return Err("Target path cannot be the project root directory.".to_string());
+    }
+    let first_seg = rel.split('/').next().unwrap_or("");
+    if first_seg.eq_ignore_ascii_case(".git") {
+        return Err("Modifying .git/ is blocked for safety.".to_string());
+    }
+    Ok((canon_root, resolved, rel))
+}
+
+pub fn compute_line_diff(old_text: &str, new_text: &str) -> (usize, usize, Vec<String>) {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    if old_lines == new_lines {
+        return (0, 0, Vec::new());
+    }
+
+    // Trim common prefix and suffix before bounded LCS so diffs stay snappy and clean.
+    let mut prefix = 0usize;
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let mid_old = &old_lines[prefix..old_end];
+    let mid_new = &new_lines[prefix..new_end];
+    let mut diff_lines: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    const MAX_DIFF_LINES: usize = 120;
+
+    if prefix > 0 {
+        let start = prefix.saturating_sub(2);
+        if start > 0 {
+            diff_lines.push("...".to_string());
+        }
+        for line in &old_lines[start..prefix] {
+            if diff_lines.len() < MAX_DIFF_LINES {
+                diff_lines.push(format!(" {line}"));
+            }
+        }
+    }
+
+    if mid_old.len() * mid_new.len() <= 250_000 {
+        let n = mid_old.len();
+        let m = mid_new.len();
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if mid_old[i] == mid_new[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < n || j < m {
+            if i < n && j < m && mid_old[i] == mid_new[j] {
+                if diff_lines.len() < MAX_DIFF_LINES {
+                    diff_lines.push(format!(" {}", mid_old[i]));
+                }
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+                removed += 1;
+                if diff_lines.len() < MAX_DIFF_LINES {
+                    diff_lines.push(format!("-{}", mid_old[i]));
+                }
+                i += 1;
+            } else {
+                added += 1;
+                if diff_lines.len() < MAX_DIFF_LINES {
+                    diff_lines.push(format!("+{}", mid_new[j]));
+                }
+                j += 1;
+            }
+        }
+    } else {
+        removed = mid_old.len();
+        added = mid_new.len();
+        for line in mid_old.iter().take(40) {
+            if diff_lines.len() < MAX_DIFF_LINES {
+                diff_lines.push(format!("-{line}"));
+            }
+        }
+        for line in mid_new.iter().take(40) {
+            if diff_lines.len() < MAX_DIFF_LINES {
+                diff_lines.push(format!("+{line}"));
+            }
+        }
+    }
+
+    if old_end < old_lines.len() {
+        let take = (old_lines.len() - old_end).min(2);
+        for line in &old_lines[old_end..old_end + take] {
+            if diff_lines.len() < MAX_DIFF_LINES {
+                diff_lines.push(format!(" {line}"));
+            }
+        }
+        if old_end + take < old_lines.len() && diff_lines.len() < MAX_DIFF_LINES {
+            diff_lines.push("...".to_string());
+        }
+    }
+    if added + removed > diff_lines.iter().filter(|l| l.starts_with('+') || l.starts_with('-')).count() {
+        diff_lines.push("... (diff truncated)".to_string());
+    }
+
+    (added, removed, diff_lines)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_workspace_change(
+    root: &Path,
+    action: &str,
+    path: &str,
+    content: Option<&str>,
+    target: Option<&str>,
+    replacement: Option<&str>,
+    to_path: Option<&str>,
+) -> Result<(FileChangePreview, PathBuf, Option<PathBuf>, Option<String>), String> {
+    let (_canon_root, src_abs, rel_path) = resolve_safe_project_target(root, path)?;
+    match action {
+        "write" => {
+            let new_text = content.unwrap_or("").to_string();
+            if new_text.len() > 2_000_000 {
+                return Err("File content exceeds 2 MB safety limit.".to_string());
+            }
+            let is_new = !src_abs.exists();
+            let old_text = if is_new {
+                String::new()
+            } else {
+                std::fs::read_to_string(&src_abs)
+                    .map_err(|e| format!("Could not read existing file: {e}"))?
+            };
+            let (added, removed, diff_lines) = compute_line_diff(&old_text, &new_text);
+            Ok((
+                FileChangePreview {
+                    action: "write".to_string(),
+                    rel_path,
+                    to_rel_path: None,
+                    added,
+                    removed,
+                    diff_lines,
+                    is_new_file: is_new,
+                },
+                src_abs,
+                None,
+                Some(new_text),
+            ))
+        }
+        "edit" => {
+            if !src_abs.is_file() {
+                return Err(format!("File not found: {rel_path}"));
+            }
+            let t = target.unwrap_or("");
+            if t.is_empty() {
+                return Err("Missing non-empty 'target' string for edit_file.".to_string());
+            }
+            let rep = replacement.unwrap_or("");
+            let old_text = std::fs::read_to_string(&src_abs)
+                .map_err(|e| format!("Could not read file: {e}"))?;
+            if !old_text.contains(t) {
+                return Err(format!("Target text not found in {rel_path}."));
+            }
+            let new_text = old_text.replace(t, rep);
+            let (added, removed, diff_lines) = compute_line_diff(&old_text, &new_text);
+            Ok((
+                FileChangePreview {
+                    action: "edit".to_string(),
+                    rel_path,
+                    to_rel_path: None,
+                    added,
+                    removed,
+                    diff_lines,
+                    is_new_file: false,
+                },
+                src_abs,
+                None,
+                Some(new_text),
+            ))
+        }
+        "move" => {
+            if !src_abs.exists() {
+                return Err(format!("Source path not found: {rel_path}"));
+            }
+            let to_raw = to_path.unwrap_or("");
+            let (_r2, dst_abs, to_rel) = resolve_safe_project_target(root, to_raw)?;
+            Ok((
+                FileChangePreview {
+                    action: "move".to_string(),
+                    rel_path: rel_path.clone(),
+                    to_rel_path: Some(to_rel.clone()),
+                    added: 0,
+                    removed: 0,
+                    diff_lines: vec![format!("-{rel_path}"), format!("+{to_rel}")],
+                    is_new_file: false,
+                },
+                src_abs,
+                Some(dst_abs),
+                None,
+            ))
+        }
+        other => Err(format!("Unknown workspace action: {other}")),
+    }
+}
+
+pub fn preview_workspace_change(
+    root: &Path,
+    action: &str,
+    path: &str,
+    content: Option<&str>,
+    target: Option<&str>,
+    replacement: Option<&str>,
+    to_path: Option<&str>,
+) -> Result<FileChangePreview, String> {
+    let (preview, _, _, _) =
+        prepare_workspace_change(root, action, path, content, target, replacement, to_path)?;
+    Ok(preview)
+}
+
+pub fn apply_workspace_change(
+    root: &Path,
+    action: &str,
+    path: &str,
+    content: Option<&str>,
+    target: Option<&str>,
+    replacement: Option<&str>,
+    to_path: Option<&str>,
+) -> Result<FileChangePreview, String> {
+    let (preview, src_abs, dst_opt, new_text_opt) =
+        prepare_workspace_change(root, action, path, content, target, replacement, to_path)?;
+    match action {
+        "write" | "edit" => {
+            if let Some(parent) = src_abs.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating parent directory: {e}"))?;
+            }
+            let text = new_text_opt.unwrap_or_default();
+            std::fs::write(&src_abs, text.as_bytes())
+                .map_err(|e| format!("Failed writing {}: {e}", preview.rel_path))?;
+            Ok(preview)
+        }
+        "move" => {
+            let dst_abs = dst_opt.ok_or_else(|| "Missing destination path.".to_string())?;
+            if let Some(parent) = dst_abs.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating destination folder: {e}"))?;
+            }
+            std::fs::rename(&src_abs, &dst_abs)
+                .map_err(|e| format!("Failed moving file: {e}"))?;
+            Ok(preview)
+        }
+        other => Err(format!("Unknown workspace action: {other}")),
+    }
 }
 
 pub fn search_project_text(root: &Path, query: &str, limit: usize) -> Vec<WorkspaceSearchHit> {
@@ -1390,6 +1711,45 @@ mod tests {
         assert!(list[0].est_tps.is_some());
         assert!(!list[1].supported);
         assert_eq!(list[1].unsupported_reason.as_deref(), Some("no registered model family"));
+    }
+
+    #[test]
+    fn line_diff_and_workspace_mutations_work_safely() {
+        let base = std::env::temp_dir().join("vise_edit_tools_test");
+        let root = base.join("proj");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Escape and .git must be blocked.
+        assert!(preview_workspace_change(&root, "write", "../evil.txt", Some("x"), None, None, None).is_err());
+        assert!(preview_workspace_change(&root, "write", ".git/config", Some("x"), None, None, None).is_err());
+
+        // Write new file.
+        let p_write = preview_workspace_change(&root, "write", "main.cpp", Some("int a = 1;\nint b = 2;\nint c = 3;\n"), None, None, None).unwrap();
+        assert_eq!(p_write.rel_path, "main.cpp");
+        assert_eq!(p_write.added, 3);
+        assert_eq!(p_write.removed, 0);
+        assert!(!root.join("main.cpp").exists());
+
+        let applied = apply_workspace_change(&root, "write", "main.cpp", Some("int a = 1;\nint b = 2;\nint c = 3;\n"), None, None, None).unwrap();
+        assert_eq!(applied.added, 3);
+        assert!(root.join("main.cpp").exists());
+
+        // Edit file.
+        let edited = apply_workspace_change(&root, "edit", "main.cpp", None, Some("int b = 2;"), Some("int b = 20;\nint d = 40;"), None).unwrap();
+        assert_eq!(edited.added, 2);
+        assert_eq!(edited.removed, 1);
+
+        // Move file inside root.
+        let moved = apply_workspace_change(&root, "move", "main.cpp", None, None, None, Some("src/main.cpp")).unwrap();
+        assert_eq!(moved.to_rel_path.as_deref(), Some("src/main.cpp"));
+        assert!(root.join("src/main.cpp").exists());
+        assert!(!root.join("main.cpp").exists());
+
+        // Move outside root must fail.
+        assert!(apply_workspace_change(&root, "move", "src/main.cpp", None, None, None, Some("../outside.cpp")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

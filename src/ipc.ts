@@ -7,6 +7,7 @@ import type {
   ChatProject,
   DownloadProgress,
   ExternalMcpToolResult,
+  FileChangePreview,
   FitParamsResult,
   HardwareInfo,
   LlmfitResponse,
@@ -113,6 +114,46 @@ export async function listProjectFiles(rootPath: string, query?: string): Promis
 
 export async function readProjectFile(rootPath: string, filePath: string): Promise<ChatAttachment> {
   return invoke<ChatAttachment>("read_project_file", { rootPath, filePath });
+}
+
+export async function previewWorkspaceChange(params: {
+  rootPath: string;
+  action: "write" | "edit" | "move";
+  path: string;
+  content?: string | null;
+  target?: string | null;
+  replacement?: string | null;
+  toPath?: string | null;
+}): Promise<FileChangePreview> {
+  return invoke<FileChangePreview>("preview_workspace_change", {
+    rootPath: params.rootPath,
+    action: params.action,
+    path: params.path,
+    content: params.content ?? null,
+    target: params.target ?? null,
+    replacement: params.replacement ?? null,
+    toPath: params.toPath ?? null,
+  });
+}
+
+export async function applyWorkspaceChange(params: {
+  rootPath: string;
+  action: "write" | "edit" | "move";
+  path: string;
+  content?: string | null;
+  target?: string | null;
+  replacement?: string | null;
+  toPath?: string | null;
+}): Promise<FileChangePreview> {
+  return invoke<FileChangePreview>("apply_workspace_change", {
+    rootPath: params.rootPath,
+    action: params.action,
+    path: params.path,
+    content: params.content ?? null,
+    target: params.target ?? null,
+    replacement: params.replacement ?? null,
+    toPath: params.toPath ?? null,
+  });
 }
 
 export async function openProjectFolder(rootPath: string): Promise<void> {

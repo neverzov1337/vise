@@ -8,7 +8,7 @@ The UI is 100% English in a monochrome obsidian/graphite aesthetic with a matchi
 
 ## Quick Start
 
-1. Download **`Vise-v0.3.3-windows-x64.zip`** (or standalone `vise.exe` + `vise-cli.exe`) from the [Releases](https://github.com/neverzov1337/vise/releases/latest) page.
+1. Download **`Vise-v0.4.0-windows-x64.zip`** (or standalone `vise.exe` + `vise-cli.exe`) from the [Releases](https://github.com/neverzov1337/vise/releases/latest) page.
 2. Run `vise.exe`.
 3. Open **Settings -> Inference Engine** to pick your backend (or click **Update llama.cpp** to install the latest `ggml-org/llama.cpp` Vulkan build into `%LOCALAPPDATA%\Vise\bin`).
 4. Point Vise at any `.gguf` or `.basalt` folder (auto-scans `~/models`, `~/Downloads`, `~/.lmstudio/models`, `~/.magnitude/models`, `~/.cache/huggingface/hub`, `VISE_MODELS_DIR`, drive `:\models` roots, and custom folders).
@@ -77,7 +77,7 @@ Exposed MCP tools (8):
 | `vise_read_project_file` | Safe file read with canonical root path-traversal protection |
 | `vise_search_project_text` | Case-insensitive text search across project files (skips binaries and build dirs) |
 
-Vise Chat also supports connecting **external stdio MCP servers** under **Settings -> External MCP Servers** (with automatic Windows `.cmd`/`.bat`/`npx`/`npm`/`pnpm`/`yarn`/`uvx` handling) and toggling them alongside the 3 built-in workspace tools via the **Tools** button in the composer.
+Vise Chat includes **6 built-in workspace tools** (`list_files`, `read_file`, `search_text`, `write_file`, `edit_file`, `move_file`) confined to the linked project folder (blocks `..` and `.git/` writes). Every file mutation pauses on an inline **`Allow / Deny`** approval card showing the diff and line counts (`main.cpp +10 -5`). You can also attach external stdio MCP servers under **Settings -> External MCP Servers** (with automatic Windows `.cmd`/`.bat`/`npx`/`npm`/`pnpm`/`yarn`/`uvx` handling) and toggle everything via the **Tools** button in the composer.
 
 ## Measured Benchmarks (Reference Hardware)
 

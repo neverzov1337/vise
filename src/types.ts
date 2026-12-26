@@ -220,12 +220,39 @@ export interface WorkspaceSearchHit {
   preview: string;
 }
 
+export interface FileChangePreview {
+  action: "write" | "edit" | "move";
+  relPath: string;
+  toRelPath?: string | null;
+  added: number;
+  removed: number;
+  diffLines: string[];
+  isNewFile: boolean;
+}
+
+export interface PendingToolApproval {
+  id: string;
+  action: "write" | "edit" | "move";
+  relPath: string;
+  toRelPath?: string | null;
+  added: number;
+  removed: number;
+  diffLines: string[];
+  onDecision: (allow: boolean) => void;
+}
+
 export interface ToolCallRecord {
   id: string;
   name: string;
   arguments: string;
   result: string;
   ok: boolean;
+  action?: "write" | "edit" | "move";
+  relPath?: string;
+  toRelPath?: string | null;
+  added?: number;
+  removed?: number;
+  diffLines?: string[];
 }
 
 export interface UserSettings {

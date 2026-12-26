@@ -1917,6 +1917,98 @@ svg { flex-shrink: 0; display: block; }
   color: var(--ink-3);
 }
 
+.changed-files-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.diff-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-well);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.diff-file-name {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.diff-add {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.diff-del {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.approval-card {
+  width: 100%;
+  margin-bottom: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  box-shadow: var(--glow-btn);
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  background: var(--bg-well);
+  border-bottom: 1px solid var(--line);
+}
+
+.approval-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--ink);
+}
+
+.diff-view {
+  max-height: 240px;
+  overflow: auto;
+  background: var(--bg-canvas);
+  padding: 6px 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.diff-line {
+  padding: 0 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink-2);
+}
+
+.diff-line.is-add {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.diff-line.is-del {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.diff-line.is-ctx {
+  color: var(--ink-3);
+}
+
 .inline-banner.is-neutral {
   color: var(--ink-2);
   border-color: var(--line-strong);

@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   type ChatThread,
   type ModelSpec,
+  type PendingToolApproval,
   type ProjectFileEntry,
   type SqueezePreset,
   type ToolCallRecord,
@@ -35,12 +36,47 @@ const SLASH_COMMANDS = [
   { cmd: "/new", desc: "Start a new conversation" },
 ];
 
+const DiffPreview: React.FC<{ lines: string[] }> = ({ lines }) => (
+  <div className="diff-view mono">
+    {lines.map((line, i) => {
+      const cls =
+        line.startsWith("+") ? "is-add" : line.startsWith("-") ? "is-del" : "is-ctx";
+      return (
+        <div key={i} className={`diff-line ${cls}`}>
+          {line || " "}
+        </div>
+      );
+    })}
+  </div>
+);
+
+const FileDiffBadge: React.FC<{
+  relPath: string;
+  toRelPath?: string | null;
+  added?: number;
+  removed?: number;
+  action?: "write" | "edit" | "move";
+}> = ({ relPath, toRelPath, added = 0, removed = 0, action }) => (
+  <span className="diff-summary-pill mono">
+    <span className="diff-file-name">
+      {action === "move" && toRelPath ? `${relPath} -> ${toRelPath}` : relPath}
+    </span>
+    {action !== "move" && (
+      <>
+        <span className="diff-add">+{added}</span>
+        <span className="diff-del">-{removed}</span>
+      </>
+    )}
+  </span>
+);
+
 const ToolCallsList: React.FC<{ calls: ToolCallRecord[] }> = ({ calls }) => {
   const [openId, setOpenId] = useState<string | null>(null);
   return (
     <div className="tool-calls-wrap">
       {calls.map((tc) => {
         const isOpen = openId === tc.id;
+        const hasDiff = Boolean(tc.relPath && tc.action);
         return (
           <div key={tc.id} className={`tool-call-card ${tc.ok ? "" : "is-err"}`}>
             <button
@@ -50,14 +86,33 @@ const ToolCallsList: React.FC<{ calls: ToolCallRecord[] }> = ({ calls }) => {
               onClick={() => setOpenId(isOpen ? null : tc.id)}
             >
               <IconWrench size={16} />
-              <span className="mono tool-call-name">{tc.name}</span>
+              <span className="mono tool-call-name">
+                {tc.name}
+                {hasDiff && (
+                  <span style={{ marginLeft: 8 }}>
+                    <FileDiffBadge
+                      relPath={tc.relPath!}
+                      toRelPath={tc.toRelPath}
+                      added={tc.added}
+                      removed={tc.removed}
+                      action={tc.action}
+                    />
+                  </span>
+                )}
+              </span>
               <span className={`tool-call-status mono ${tc.ok ? "is-ok" : "is-danger"}`}>
-                {tc.ok ? "ok" : "error"}
+                {tc.ok ? "ok" : "denied/error"}
               </span>
               <IconChevronDown size={16} className={isOpen ? "is-rot" : ""} />
             </button>
             {isOpen && (
               <div className="tool-call-body mono">
+                {tc.diffLines && tc.diffLines.length > 0 && (
+                  <div className="tool-call-sec">
+                    <span className="tool-call-lbl">Diff</span>
+                    <DiffPreview lines={tc.diffLines} />
+                  </div>
+                )}
                 <div className="tool-call-sec">
                   <span className="tool-call-lbl">Args</span>
                   <pre>{tc.arguments || "{}"}</pre>
@@ -71,6 +126,49 @@ const ToolCallsList: React.FC<{ calls: ToolCallRecord[] }> = ({ calls }) => {
           </div>
         );
       })}
+    </div>
+  );
+};
+
+const PendingApprovalCard: React.FC<{ approval: PendingToolApproval }> = ({ approval }) => {
+  const actionLabel =
+    approval.action === "write"
+      ? "Write file"
+      : approval.action === "edit"
+        ? "Edit file"
+        : "Move file";
+  return (
+    <div className="approval-card" role="region" aria-label="Approve file change">
+      <div className="approval-head">
+        <div className="approval-title">
+          <IconEdit size={16} />
+          <span className="strong small">{actionLabel}</span>
+          <FileDiffBadge
+            relPath={approval.relPath}
+            toRelPath={approval.toRelPath}
+            added={approval.added}
+            removed={approval.removed}
+            action={approval.action}
+          />
+        </div>
+        <div className="row-actions">
+          <button
+            type="button"
+            className="btn-outline is-sm"
+            onClick={() => approval.onDecision(false)}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="btn-solid is-sm"
+            onClick={() => approval.onDecision(true)}
+          >
+            Allow
+          </button>
+        </div>
+      </div>
+      {approval.diffLines.length > 0 && <DiffPreview lines={approval.diffLines} />}
     </div>
   );
 };
@@ -109,6 +207,7 @@ export const ChatView: React.FC<{
   onSlashAction: (cmd: string) => void;
   draft?: string;
   onChangeDraft?: (text: string) => void;
+  pendingApproval?: PendingToolApproval | null;
 }> = ({
   chat,
   models,
@@ -143,6 +242,7 @@ export const ChatView: React.FC<{
   onSlashAction,
   draft,
   onChangeDraft,
+  pendingApproval = null,
 }) => {
   const [localInput, setLocalInput] = useState("");
   const input = draft ?? localInput;
@@ -460,6 +560,22 @@ export const ChatView: React.FC<{
                 ) : (
                   <MarkdownBody content={msg.content} />
                 )}
+                {msg.toolCalls && msg.toolCalls.some((tc) => tc.ok && tc.relPath && tc.action) && (
+                  <div className="changed-files-strip">
+                    {msg.toolCalls
+                      .filter((tc) => tc.ok && tc.relPath && tc.action)
+                      .map((tc) => (
+                        <FileDiffBadge
+                          key={`sum-${tc.id}`}
+                          relPath={tc.relPath!}
+                          toRelPath={tc.toRelPath}
+                          added={tc.added}
+                          removed={tc.removed}
+                          action={tc.action}
+                        />
+                      ))}
+                  </div>
+                )}
                 <div className="msg-actions">
                   <button
                     type="button"
@@ -493,6 +609,7 @@ export const ChatView: React.FC<{
 
           {streaming && (
             <div className="msg-row is-assistant">
+              {pendingApproval && <PendingApprovalCard approval={pendingApproval} />}
               <MarkdownBody content={streamingText} streaming />
             </div>
           )}
