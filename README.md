@@ -4,6 +4,21 @@ Native desktop LLM workspace built on **Tauri 2 (Rust + React/TypeScript)** for 
 
 The UI is 100% English in a monochrome obsidian/graphite aesthetic with a matching light theme.
 
+![Vise Chat](docs/screenshots/chat.png)
+
+## Quick Start
+
+1. Download **`Vise-v0.3.0-windows-x64.zip`** (or standalone `vise.exe` + `vise-cli.exe`) from the [Releases](https://github.com/neverzov1337/vise/releases/latest) page.
+2. Run `vise.exe`.
+3. Open **Settings -> Inference Engine** to pick your backend (or click **Update llama.cpp** to install the latest `ggml-org/llama.cpp` Vulkan build into `%LOCALAPPDATA%\Vise\bin`).
+4. Point Vise at any `.gguf` or `.basalt` folder (auto-scans `~/models`, `~/Downloads`, `~/.lmstudio/models`, `~/.magnitude/models`, `~/.cache/huggingface/hub`, `VISE_MODELS_DIR`, drive `:\models` roots, and custom folders).
+
+## Screenshots
+
+| Squeezer & Live Memory Caliper | Multi-Engine Settings |
+|---|---|
+| ![Vise Squeezer](docs/screenshots/squeezer.png) | ![Vise Engines](docs/screenshots/engines.png) |
+
 ## Supported Engines
 
 Switch engines anytime under **Settings -> Inference Engine**:
@@ -22,11 +37,50 @@ Switch engines anytime under **Settings -> Inference Engine**:
 ## Key Features
 - **Minimal Squeezer**: 4 presets (`Turbo`, `Balanced`, `Long Context`, `Auto Fit`), 4 core controls (`Model`, `Context`, `GPU Layers` / `Experts in RAM`, `Cache Precision: Full / F8 / Q8 / Q4`), `Auto-Fit` (`llama-fit-params`), `Speed Test` (`llama-bench -o json` with `%` delta badges), and a collapsible `Advanced` drawer (`Backend`, `Threads`, `Batch`, `Ubatch`, `VRAM Margin`, `Flash Attention`, `Single Slot`, `Unified Cache`, `Jinja`, `Runtime Auto-Fit`, `Disable mmap`, `High Priority`, `Lazy Engram (Qwen4)`, **Speculative Decoding** with auto-discovered `dflash-*`/`mtp-*` drafters, CLI copy, `.bat` export, logs).
 - **Chat Workspace**: Antigravity-inspired calm layout with folder-bound `Projects`, `@` file mentions (canonical path traversal protection, 200 KB cap), right-side `FileDrawer`, `Ctrl+K` Command Palette, slash commands (`/squeeze`, `/models`, `/settings`, `/new`, `/clear`), sticky auto-scroll with jump-to-bottom button, reasoning `<think>` folding (`delta.reasoning_content`), and multi-round OpenAI `tool_calls`.
-- **Live Hardware Telemetry**: 1.5s `sysinfo` CPU/RAM polling plus zero-spawn Windows PDH (`pdh.dll`) dedicated VRAM counter. Subtracts active local engine RAM (`llama-server`, `basalt`, `magnitude`, `ollama_llama_server`) so Squeezer never double-counts loaded models, and shows `Tight (mmap)` paging headroom.
-- **Model Library & Discovery**: Scans `~/models`, `~/Desktop/models`, `~/Downloads`, `~/.lmstudio/models`, `~/.magnitude/models`, `~/.cache/huggingface/hub`, `VISE_MODELS_DIR`, drive `:\models` roots, and user-configured folders for `.gguf` (including split shards) and `.basalt` packages. Tags standalone `dflash-*.gguf` / `mtp-*.gguf` files as drafters so they populate Squeezer's draft model dropdown automatically.
-- **CLI & MCP Server (`vise-cli`)**: Standalone binary exposing `status`, `models`, `squeeze`, `ask`, and `mcp` (8 stdio MCP tools compatible with Cursor, Claude Desktop, VS Code, and Antigravity). External stdio MCP servers can also be wired directly into Vise Chat.
+- **Live Hardware Telemetry**: 1.5s `sysinfo` CPU/RAM polling plus zero-spawn Windows PDH (`pdh.dll`) dedicated VRAM counter. Subtracts active local engine RAM (`llama-server`, `basalt`, `magnitude`, `ollama_llama_server`) so Squeezer never double-counts loaded models, and displays `Tight (mmap)` paging headroom.
+- **Model Library & Quantizer**: GGUF v2/v3 header parser (including split shards and auto-tagging standalone `dflash-*.gguf` / `mtp-*.gguf` files as drafters), `.basalt` package discovery, `llmfit` catalog integration, and `llama-quantize` runner with live `[current/total]` progress.
+- **CLI & MCP Server (`vise-cli`)**: Standalone binary exposing `status`, `models`, `squeeze`, `ask`, and `mcp` (8 stdio MCP tools).
+
+## CLI & MCP Server
+
+```powershell
+vise-cli.exe status
+vise-cli.exe models
+vise-cli.exe squeeze path\to\model.gguf --ctx 8192 --kv q8_0
+vise-cli.exe ask "Write a quick sort in Rust"
+```
+
+### Connecting Vise as an MCP Server (stdio, `2024-11-05`)
+
+Add to Cursor, Claude Desktop, VS Code, or Antigravity:
+
+```json
+{
+  "mcpServers": {
+    "vise": {
+      "command": "C:\\path\\to\\vise-cli.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools (8):
+| Tool | Description |
+|---|---|
+| `vise_status` | Live GPU, VRAM, RAM (OS vs engine working set), pagefile, and server health |
+| `vise_list_models` | Discovered local `.gguf` and `.basalt` models with parsed metadata |
+| `vise_estimate_fit` | VRAM/RAM/mmap fit and roofline tok/s estimate for any local model |
+| `vise_server_command` | Recommended `llama-server` command line and flags |
+| `vise_chat` | Send a prompt to the running local OpenAI-compatible endpoint |
+| `vise_list_project_files` | Safe file listing inside a project folder (skips `.git`, `node_modules`, `target`, `dist`) |
+| `vise_read_project_file` | Safe file read with canonical root path-traversal protection |
+| `vise_search_project_text` | Case-insensitive text search across project files (skips binaries and build dirs) |
+
+Vise Chat also supports connecting **external stdio MCP servers** under **Settings -> External MCP Servers** (with automatic Windows `.cmd`/`.bat`/`npx`/`npm`/`pnpm`/`yarn`/`uvx` handling) and toggling them alongside the 3 built-in workspace tools via the **Tools** button in the composer.
 
 ## Measured Benchmarks (Reference Hardware)
+
 Measured on **AMD Radeon RX 6700 XT (12 GB, RDNA2, Vulkan)** + **Ryzen 7 5700X / 16 GB DDR4 / SATA SSD** with `llama.cpp b13638`:
 
 ### `Qwen4-35B-A3B-UD-IQ2_M` (Hybrid: `-ngl 99 -ncmoe 18 -c 8192 -ctk q8_0 -ctv q8_0 -fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`)
@@ -39,9 +93,9 @@ Deterministic coding prompt (`temperature=0`, `max_tokens=256`, warmed):
 | External DFlash (`Q4_K_M`, `n=3`) | 47.2s | 8.61 | 19.78 | -1.3% | 40.6% (140/345) | 2.22 |
 | External DFlash (`Q4_K_M`, `n=6`) | 43.0s | 9.05 | 12.51 | -37.6% | 19.2% (136/709) | 2.14 |
 
-Takeaway: speculative decoding gives huge gains when all weights stay in VRAM (e.g. Blackwell / 48 GB GPUs). On a VRAM + DDR4 hybrid MoE split, wide draft windows (`n=6`) read too many distinct experts from DDR4 per verify step and actually hurt throughput.
+Takeaway: speculative decoding delivers huge speedups when all weights stay in VRAM (e.g. Blackwell / high-VRAM GPUs). On a VRAM + DDR4 hybrid MoE split, wide draft windows (`n=6`) read too many distinct experts from DDR4 per verify step and reduce throughput.
 
-### `mlabonne_Qwen3-8B-abliterated-Q4_K_M.gguf` (4.68 GB, `llama-bench -p 512 -n 128`)
+### `Qwen3-8B-abliterated-Q4_K_M.gguf` (4.68 GB, `llama-bench -p 512 -n 128`)
 | Profile | Depth | `pp512` (tok/s) | `tg128` (tok/s) |
 |---|---:|---:|---:|
 | `fa=auto, f16, ub=512` (default) | 0 | 626.5 | 61.14 |
@@ -58,26 +112,6 @@ Takeaway: speculative decoding gives huge gains when all weights stay in VRAM (e
 | `fa=auto, f16, ub=512` | 1401.3 | **119.96** |
 | `fa=off, f16, ub=512` | **1947.6** | 119.51 |
 
-## CLI & MCP Usage
-```powershell
-vise-cli.exe status
-vise-cli.exe models
-vise-cli.exe squeeze path\to\model.gguf --ctx 8192 --kv q8_0
-vise-cli.exe ask "Write a quick sort in Rust"
-```
-
-MCP server config (stdio):
-```json
-{
-  "mcpServers": {
-    "vise": {
-      "command": "C:\\path\\to\\vise-cli.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
 ## Build & Test
 ```powershell
 npm ci
@@ -85,6 +119,7 @@ npm run build
 cargo test --manifest-path src-tauri\Cargo.toml
 npm run tauri build
 ```
+
 Outputs:
 - `src-tauri\target\release\vise.exe`
 - `src-tauri\target\release\vise-cli.exe`
