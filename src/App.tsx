@@ -240,6 +240,7 @@ export default function App() {
   const viewRef = useRef<ViewId>(initSnap?.view ?? "chat");
   const healthFailStreakRef = useRef(0);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [draftsByChat, setDraftsByChat] = useState<Record<string, string>>({});
 
   useEffect(() => { serverRunningRef.current = serverRunning; }, [serverRunning]);
   useEffect(() => { serverStartingRef.current = serverStarting; }, [serverStarting]);
@@ -1903,6 +1904,12 @@ export default function App() {
               onStartServer={() => void handleStartServer()}
               onOpenSqueezer={() => setView("squeezer")}
               onSlashAction={handleSlashAction}
+              draft={draftsByChat[activeChat.id] ?? ""}
+              onChangeDraft={(text) =>
+                setDraftsByChat((prev) =>
+                  prev[activeChat.id] === text ? prev : { ...prev, [activeChat.id]: text }
+                )
+              }
             />
           )}
 

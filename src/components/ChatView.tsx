@@ -107,6 +107,8 @@ export const ChatView: React.FC<{
   onStartServer: () => void;
   onOpenSqueezer: () => void;
   onSlashAction: (cmd: string) => void;
+  draft?: string;
+  onChangeDraft?: (text: string) => void;
 }> = ({
   chat,
   models,
@@ -139,8 +141,19 @@ export const ChatView: React.FC<{
   onStartServer,
   onOpenSqueezer,
   onSlashAction,
+  draft,
+  onChangeDraft,
 }) => {
-  const [input, setInput] = useState("");
+  const [localInput, setLocalInput] = useState("");
+  const input = draft ?? localInput;
+  const setInput = (next: string | ((prev: string) => string)) => {
+    const resolved = typeof next === "function" ? next(input) : next;
+    if (onChangeDraft) {
+      onChangeDraft(resolved);
+    } else {
+      setLocalInput(resolved);
+    }
+  };
   const [modelOpen, setModelOpen] = useState(modelMenuInitialOpen);
   const [presetOpen, setPresetOpen] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
