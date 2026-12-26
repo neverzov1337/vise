@@ -71,11 +71,20 @@ fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
 }
 
 fn cmd_status(args: &[String]) -> i32 {
+    let cfg = engine::load_settings();
     let port: u16 = flag_value(args, "--port")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(8080);
+        .unwrap_or(cfg.port);
     let as_json = has_flag(args, "--json");
-    let hw = hardware::scan_hardware();
+    let mut hw = hardware::scan_hardware();
+    if hw.tools.llama_server.is_none() { hw.tools.llama_server = cfg.llama_server_path; }
+    if hw.tools.llama_bench.is_none() { hw.tools.llama_bench = cfg.llama_bench_path; }
+    if hw.tools.llama_fit_params.is_none() { hw.tools.llama_fit_params = cfg.llama_fit_params_path; }
+    if hw.tools.llama_quantize.is_none() { hw.tools.llama_quantize = cfg.llama_quantize_path; }
+    if hw.tools.llmfit.is_none() { hw.tools.llmfit = cfg.llmfit_path; }
+    if hw.tools.basalt.is_none() { hw.tools.basalt = cfg.basalt_path; }
+    if hw.tools.magnitude.is_none() { hw.tools.magnitude = cfg.magnitude_path; }
+    if hw.tools.ollama.is_none() { hw.tools.ollama = cfg.ollama_path; }
     let tel = hardware::quick_telemetry_snapshot();
     let rt = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
@@ -121,7 +130,8 @@ fn cmd_status(args: &[String]) -> i32 {
 }
 
 fn cmd_models(args: &[String]) -> i32 {
-    let models = gguf::discover_local_models();
+    let cfg = engine::load_settings();
+    let models = gguf::discover_local_models_in(&cfg.extra_model_dirs);
     if has_flag(args, "--json") {
         println!("{}", serde_json::to_string_pretty(&models).unwrap_or_default());
         return 0;

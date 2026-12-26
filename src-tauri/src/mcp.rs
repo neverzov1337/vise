@@ -444,12 +444,10 @@ pub async fn query_local_chat(
     }
     messages.push(json!({ "role": "user", "content": prompt }));
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("HTTP init error: {e}"))?;
+    let client = engine::shared_http_client()?;
     let resp = client
         .post(&url)
+        .timeout(Duration::from_secs(180))
         .json(&json!({
             "messages": messages,
             "max_tokens": max_tokens,
@@ -552,7 +550,8 @@ fn dispatch_tool(name: &str, args: &Value, rt: &tokio::runtime::Runtime) -> Valu
             }))
         }
         "vise_list_models" => {
-            let models = gguf::discover_local_models();
+            let cfg = engine::load_settings();
+            let models = gguf::discover_local_models_in(&cfg.extra_model_dirs);
             tool_text_ok(json!({ "models": models }))
         }
         "vise_estimate_fit" => match run_fit_from_args(args) {
@@ -859,8 +858,7 @@ fn mcp_roundtrip(server: &McpServerConfig, request: Value, timeout_secs: u64) ->
     })();
 
     drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
+    engine::kill_process_tree(&mut child);
     match res {
         Ok(v) => Ok(v),
         Err(msg) => {

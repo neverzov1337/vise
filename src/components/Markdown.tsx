@@ -55,7 +55,7 @@ const CodeBlock: React.FC<{ lang: string; code: string }> = ({ lang, code }) => 
   );
 };
 
-export const MarkdownBody: React.FC<{ content: string; streaming?: boolean }> = ({ content, streaming }) => {
+export const MarkdownBody: React.FC<{ content: string; streaming?: boolean }> = React.memo(({ content, streaming }) => {
   const [showThink, setShowThink] = useState(false);
 
   // Extract optional Qwen3 <think>...</think> reasoning trace cleanly.
@@ -174,4 +174,4 @@ export const MarkdownBody: React.FC<{ content: string; streaming?: boolean }> = 
       {streaming && <span className="stream-caret" aria-hidden="true" />}
     </div>
   );
-};
+});

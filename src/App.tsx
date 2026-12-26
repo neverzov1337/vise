@@ -1012,6 +1012,7 @@ export default function App() {
       stoppingByUserRef.current = true;
       serverStartGenRef.current += 1;
       serverProcessAliveRef.current = false;
+      approvalResolverRef.current?.(false);
       abortRef.current?.abort();
       await stopServer();
       setServerRunning(false);
@@ -1326,6 +1327,21 @@ export default function App() {
     let reasoningOpen = false;
     let serverTps: number | null = null;
     let completionTokens = 0;
+    let rafHandle: number | null = null;
+    const scheduleStreamText = () => {
+      if (rafHandle !== null) return;
+      rafHandle = window.requestAnimationFrame(() => {
+        rafHandle = null;
+        setStreamingText(accum);
+      });
+    };
+    const flushStreamText = (text: string) => {
+      if (rafHandle !== null) {
+        window.cancelAnimationFrame(rafHandle);
+        rafHandle = null;
+      }
+      setStreamingText(text);
+    };
     const toolCallRecords: ToolCallRecord[] = [];
     const activeTools = buildActiveTools();
 
@@ -1408,7 +1424,7 @@ export default function App() {
                 }
                 accum += reasoningDelta;
                 completionTokens += 1;
-                setStreamingText(accum);
+                scheduleStreamText();
               }
               if (typeof delta === "string" && delta.length > 0) {
                 if (firstTokenMs === null) firstTokenMs = Math.round(performance.now() - started);
@@ -1419,7 +1435,7 @@ export default function App() {
                 roundText += delta;
                 accum += delta;
                 completionTokens += 1;
-                setStreamingText(accum);
+                scheduleStreamText();
               }
               if (Array.isArray(tcDeltas)) {
                 for (const td of tcDeltas) {
@@ -1522,7 +1538,7 @@ export default function App() {
         });
 
         for (const call of calls) {
-          setStreamingText(`${accum}${accum ? "\n\n" : ""}_Running tool: ${call.name}..._`);
+          flushStreamText(`${accum}${accum ? "\n\n" : ""}_Running tool: ${call.name}..._`);
           const outcome = await executeToolCall(call.name, call.args);
           toolCallRecords.push({
             id: call.id,
@@ -1547,7 +1563,7 @@ export default function App() {
         if (roundText.trim() && !accum.endsWith("\n")) {
           accum += "\n\n";
         }
-        setStreamingText(accum);
+        flushStreamText(accum);
       }
 
       const elapsedMs = Math.round(performance.now() - started);
@@ -1594,6 +1610,10 @@ export default function App() {
         });
       }
     } finally {
+      if (rafHandle !== null) {
+        window.cancelAnimationFrame(rafHandle);
+        rafHandle = null;
+      }
       abortRef.current = null;
       setStreaming(false);
       setStreamingText("");
@@ -1858,7 +1878,7 @@ export default function App() {
       })),
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeProject.name, serverRunning, config.port, selectedModel, fileDrawerOpen, theme, viseCliPath, effectiveConfig, vramTotal, ramTotal, gpuBw, memCtx, engineMeta.label, effectivePort, activeBaseUrl]
+    [activeProject.name, serverRunning, config.port, selectedModel, fileDrawerOpen, theme, viseCliPath, effectiveConfig, vramTotal, ramTotal, gpuBw, memCtx, engineMeta.label, effectivePort, activeBaseUrl, setAgentMode]
   );
 
   const breadcrumb =

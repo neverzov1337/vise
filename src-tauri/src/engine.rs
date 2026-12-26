@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
@@ -208,15 +208,52 @@ pub struct ChildProcesses {
     pub quantize: Option<Child>,
 }
 
+pub fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .user_agent(concat!("Vise/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| format!("HTTP init error: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+pub fn kill_process_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("Write error: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        // Windows rename fails if destination exists on some filesystems/handles; fallback cleanly.
+        let _ = std::fs::write(path, content).map_err(|we| format!("Write error: {we}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        let _ = e;
+    }
+    Ok(())
+}
+
 impl ChildProcesses {
     pub fn kill_all(&mut self) {
         if let Some(mut c) = self.server.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            kill_process_tree(&mut c);
         }
         if let Some(mut c) = self.quantize.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            kill_process_tree(&mut c);
         }
     }
 }
@@ -241,14 +278,14 @@ pub fn save_settings(settings: &UserSettings) -> Result<(), String> {
     let dir = appdata_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Settings dir error: {e}"))?;
     let json = serde_json::to_string_pretty(settings).map_err(|e| format!("JSON error: {e}"))?;
-    std::fs::write(dir.join("settings.json"), json).map_err(|e| format!("Write error: {e}"))
+    write_file_atomic(&dir.join("settings.json"), json.as_bytes())
 }
 
 pub fn load_chats() -> serde_json::Value {
     let path = appdata_dir().join("chats.json");
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_else(|| serde_json::json!([]))
 }
 
@@ -256,7 +293,7 @@ pub fn save_chats(projects: &serde_json::Value) -> Result<(), String> {
     let dir = appdata_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Chats dir error: {e}"))?;
     let json = serde_json::to_string(projects).map_err(|e| format!("JSON error: {e}"))?;
-    std::fs::write(dir.join("chats.json"), json).map_err(|e| format!("Write error: {e}"))
+    write_file_atomic(&dir.join("chats.json"), json.as_bytes())
 }
 
 pub fn read_attachment(path: &Path) -> Result<ChatAttachment, String> {
@@ -551,10 +588,16 @@ fn prepare_workspace_change(
             let rep = replacement.unwrap_or("");
             let old_text = std::fs::read_to_string(&src_abs)
                 .map_err(|e| format!("Could not read file: {e}"))?;
-            if !old_text.contains(t) {
+            let match_count = old_text.matches(t).count();
+            if match_count == 0 {
                 return Err(format!("Target text not found in {rel_path}."));
             }
-            let new_text = old_text.replace(t, rep);
+            if match_count > 1 {
+                return Err(format!(
+                    "Target text matched {match_count} times in {rel_path}; include more surrounding context."
+                ));
+            }
+            let new_text = old_text.replacen(t, rep, 1);
             let (added, removed, diff_lines) = compute_line_diff(&old_text, &new_text);
             Ok((
                 FileChangePreview {
@@ -577,6 +620,9 @@ fn prepare_workspace_change(
             }
             let to_raw = to_path.unwrap_or("");
             let (_r2, dst_abs, to_rel) = resolve_safe_project_target(root, to_raw)?;
+            if dst_abs.exists() && dst_abs != src_abs {
+                return Err(format!("Destination already exists: {to_rel}"));
+            }
             Ok((
                 FileChangePreview {
                     action: "move".to_string(),
@@ -799,10 +845,7 @@ async fn stream_chat_inner(
     api_key: Option<&str>,
     body: serde_json::Value,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("HTTP init error: {e}"))?;
+    let client = shared_http_client()?;
     let mut req = client.post(url).json(&body);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.bearer_auth(key);
@@ -883,13 +926,12 @@ pub async fn check_health(port: u16) -> bool {
 }
 
 pub async fn check_health_url(url: &str, api_key: Option<&str>) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(1200))
-        .build()
-    else {
+    let Ok(client) = shared_http_client() else {
         return false;
     };
-    let mut req = client.get(url);
+    let mut req = client
+        .get(url)
+        .timeout(std::time::Duration::from_millis(1200));
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.bearer_auth(key);
     }
@@ -1114,11 +1156,10 @@ pub async fn fetch_openai_models(base_url: &str, api_key: Option<&str>) -> Resul
         return Err("Base URL is empty.".to_string());
     }
     let models_url = format!("{trimmed}/models");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(4))
-        .build()
-        .map_err(|e| format!("HTTP init error: {e}"))?;
-    let mut req = client.get(&models_url);
+    let client = shared_http_client()?;
+    let mut req = client
+        .get(&models_url)
+        .timeout(std::time::Duration::from_secs(4));
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.bearer_auth(key);
     }
@@ -1169,8 +1210,7 @@ pub fn spawn_server_with_env(
 ) -> Result<(), String> {
     let mut guard = procs.lock().map_err(|_| "Process lock poisoned.")?;
     if let Some(mut existing) = guard.server.take() {
-        let _ = existing.kill();
-        let _ = existing.wait();
+        kill_process_tree(&mut existing);
     }
 
     let mut cmd = Command::new(&exe_path);
@@ -1231,8 +1271,7 @@ pub fn spawn_server_with_env(
 pub fn stop_server(procs: &Arc<Mutex<ChildProcesses>>) -> Result<(), String> {
     let mut guard = procs.lock().map_err(|_| "Process lock poisoned.")?;
     if let Some(mut c) = guard.server.take() {
-        let _ = c.kill();
-        let _ = c.wait();
+        kill_process_tree(&mut c);
     }
     Ok(())
 }
@@ -1512,8 +1551,7 @@ pub fn spawn_quantize(
 pub fn stop_quantize(procs: &Arc<Mutex<ChildProcesses>>) -> Result<(), String> {
     let mut guard = procs.lock().map_err(|_| "Process lock poisoned.")?;
     if let Some(mut c) = guard.quantize.take() {
-        let _ = c.kill();
-        let _ = c.wait();
+        kill_process_tree(&mut c);
     }
     Ok(())
 }
@@ -1541,10 +1579,7 @@ pub fn parse_quantize_progress(line: &str) -> Option<QuantizeProgressEvent> {
 }
 
 pub async fn download_llamacpp_vulkan(app: AppHandle) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Vise-Desktop/0.3")
-        .build()
-        .map_err(|e| format!("HTTP init error: {e}"))?;
+    let client = shared_http_client()?;
 
     let _ = app.emit("download-progress", DownloadProgress {
         phase: "Fetching latest ggml-org/llama.cpp release...".to_string(),
@@ -1752,6 +1787,13 @@ mod tests {
 
         // Move outside root must fail.
         assert!(apply_workspace_change(&root, "move", "src/main.cpp", None, None, None, Some("../outside.cpp")).is_err());
+
+        // Ambiguous edit matching multiple occurrences must fail loudly.
+        std::fs::write(root.join("dup.txt"), "foo\nbar\nfoo\n").unwrap();
+        assert!(apply_workspace_change(&root, "edit", "dup.txt", None, Some("foo"), Some("baz"), None).is_err());
+
+        // Move onto an existing file must fail instead of clobbering.
+        assert!(apply_workspace_change(&root, "move", "dup.txt", None, None, None, Some("src/main.cpp")).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }
