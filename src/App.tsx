@@ -28,6 +28,7 @@ import {
   getBinDir,
   getViseCliPath,
   inspectGguf,
+  isTauri,
   listEngineModels,
   listProjectFiles,
   loadChats,
@@ -40,6 +41,7 @@ import {
   pickExeFile,
   pickGgufFile,
   pickProjectFolder,
+  proxyChatStream,
   readProjectFile,
   requestAttention,
   runBenchmark,
@@ -855,6 +857,22 @@ export default function App() {
           setServerRunning(true);
           setServerStarting(false);
           setServerStartElapsedSec(0);
+          if (activeEngine === "magnitude") {
+            try {
+              const ids = await listEngineModels(activeBaseUrl, settings.remoteApiKey);
+              if (ids.length > 0 && !settings.remoteModelId) {
+                updateSettings({ remoteModelId: ids[0] });
+              } else if (ids.length === 0) {
+                showToast(
+                  "Magnitude is online with no loaded model yet. Run `magnitude models list` and `magnitude models load <id>`.",
+                  false,
+                  undefined,
+                  9000
+                );
+                return;
+              }
+            } catch {}
+          }
           announceServerReady(readyLabel, effectivePort, elapsedSec);
           return;
         }
@@ -1059,43 +1077,9 @@ export default function App() {
           headers.Authorization = `Bearer ${settings.remoteApiKey.trim()}`;
         }
 
-        const resp = await fetch(`${activeBaseUrl}/chat/completions`, {
-          method: "POST",
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify(payloadBody),
-        });
-
-        if (!resp.ok || !resp.body) {
-          let detail = `${engineMeta.label} returned HTTP ${resp.status}`;
-          try {
-            const errBody = await resp.text();
-            if (errBody.trim()) {
-              try {
-                const parsedErr = JSON.parse(errBody);
-                const msg = parsedErr?.error?.message ?? parsedErr?.message ?? errBody;
-                detail += `: ${String(msg).slice(0, 260)}`;
-              } catch {
-                detail += `: ${errBody.slice(0, 260)}`;
-              }
-            }
-          } catch {}
-          if (resp.status === 400 && activeTools.length > 0) {
-            detail += " (Try disabling Tools or enabling --jinja in Squeezer -> Advanced.)";
-          }
-          const httpErr = new Error(detail);
-          httpErr.name = "HttpStatusError";
-          throw httpErr;
-        }
-
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
         let buf = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
+        const handleSseChunk = (textChunk: string) => {
+          buf += textChunk;
           const lines = buf.split("\n");
           buf = lines.pop() ?? "";
           for (const raw of lines) {
@@ -1149,6 +1133,66 @@ export default function App() {
               }
             } catch {}
           }
+        };
+
+        const chatUrl = `${activeBaseUrl}/chat/completions`;
+        if (isTauri()) {
+          // Stream through Rust reqwest so WebView CORS (e.g. Magnitude 403 on OPTIONS) never blocks requests.
+          try {
+            await proxyChatStream(chatUrl, settings.remoteApiKey, payloadBody, controller.signal, handleSseChunk);
+          } catch (err) {
+            const msg = String((err as Error)?.message ?? err);
+            if ((err as Error)?.name === "AbortError") throw err;
+            let detail = `${engineMeta.label}: ${msg}`;
+            if (activeEngine === "magnitude" && msg.includes("404")) {
+              detail += " (No model loaded in Magnitude. Run `magnitude models list` and `magnitude models load <id>`, then pick it under Settings -> Fetch Models.)";
+            } else if (msg.includes("HTTP 400") && activeTools.length > 0) {
+              detail += " (Try disabling Tools or enabling --jinja in Squeezer -> Advanced.)";
+            }
+            const httpErr = new Error(detail);
+            httpErr.name = "HttpStatusError";
+            throw httpErr;
+          }
+        } else {
+          const resp = await fetch(chatUrl, {
+            method: "POST",
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify(payloadBody),
+          });
+
+          if (!resp.ok || !resp.body) {
+            let detail = `${engineMeta.label} returned HTTP ${resp.status}`;
+            try {
+              const errBody = await resp.text();
+              if (errBody.trim()) {
+                try {
+                  const parsedErr = JSON.parse(errBody);
+                  const msg = parsedErr?.error?.message ?? parsedErr?.message ?? errBody;
+                  detail += `: ${String(msg).slice(0, 260)}`;
+                } catch {
+                  detail += `: ${errBody.slice(0, 260)}`;
+                }
+              }
+            } catch {}
+            if (resp.status === 400 && activeTools.length > 0) {
+              detail += " (Try disabling Tools or enabling --jinja in Squeezer -> Advanced.)";
+            }
+            const httpErr = new Error(detail);
+            httpErr.name = "HttpStatusError";
+            throw httpErr;
+          }
+
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            handleSseChunk(decoder.decode(value, { stream: true }));
+          }
+        }
+        if (buf.trim()) {
+          handleSseChunk("\n");
         }
 
         if (reasoningOpen) {

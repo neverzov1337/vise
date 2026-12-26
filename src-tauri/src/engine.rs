@@ -1,9 +1,11 @@
 use crate::hardware::vise_bin_dir;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -431,6 +433,123 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
     {
         let _ = path;
         Err("Open folder is implemented for Windows.".to_string())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStreamChunkEvent {
+    pub request_id: String,
+    pub text: String,
+}
+
+pub type ChatStreamMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+pub async fn stream_chat_completion(
+    app: AppHandle,
+    streams: ChatStreamMap,
+    request_id: String,
+    url: String,
+    api_key: Option<String>,
+    body: serde_json::Value,
+) -> Result<(), String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = streams.lock() {
+        guard.insert(request_id.clone(), Arc::clone(&cancel_flag));
+    }
+
+    let result = stream_chat_inner(&app, &cancel_flag, &request_id, &url, api_key.as_deref(), body).await;
+
+    if let Ok(mut guard) = streams.lock() {
+        guard.remove(&request_id);
+    }
+    result
+}
+
+async fn stream_chat_inner(
+    app: &AppHandle,
+    cancel_flag: &AtomicBool,
+    request_id: &str,
+    url: &str,
+    api_key: Option<&str>,
+    body: serde_json::Value,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP init error: {e}"))?;
+    let mut req = client.post(url).json(&body);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| format!("Network error: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_text = resp.text().await.unwrap_or_default();
+        let detail = if err_text.trim().is_empty() {
+            format!("HTTP {}", status.as_u16())
+        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&err_text) {
+            let msg = v
+                .pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .and_then(|x| x.as_str())
+                .unwrap_or(err_text.trim());
+            format!("HTTP {}: {}", status.as_u16(), msg.chars().take(280).collect::<String>())
+        } else {
+            format!("HTTP {}: {}", status.as_u16(), err_text.trim().chars().take(280).collect::<String>())
+        };
+        return Err(detail);
+    }
+
+    let mut byte_stream = resp.bytes_stream();
+    let mut carry: Vec<u8> = Vec::new();
+    while let Some(chunk_res) = byte_stream.next().await {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("__ABORTED__".to_string());
+        }
+        let chunk = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
+        carry.extend_from_slice(&chunk);
+        // Decode valid UTF-8 prefix and keep any split multi-byte sequence for the next chunk.
+        let valid_len = match std::str::from_utf8(&carry) {
+            Ok(_) => carry.len(),
+            Err(e) => {
+                if e.error_len().is_some() {
+                    carry.len()
+                } else {
+                    e.valid_up_to()
+                }
+            }
+        };
+        if valid_len > 0 {
+            let text = String::from_utf8_lossy(&carry[..valid_len]).to_string();
+            carry.drain(..valid_len);
+            let _ = app.emit(
+                "chat-stream-chunk",
+                ChatStreamChunkEvent {
+                    request_id: request_id.to_string(),
+                    text,
+                },
+            );
+        }
+    }
+    if !carry.is_empty() && !cancel_flag.load(Ordering::Relaxed) {
+        let text = String::from_utf8_lossy(&carry).to_string();
+        let _ = app.emit(
+            "chat-stream-chunk",
+            ChatStreamChunkEvent {
+                request_id: request_id.to_string(),
+                text,
+            },
+        );
+    }
+    Ok(())
+}
+
+pub fn cancel_chat_stream(streams: &ChatStreamMap, request_id: &str) {
+    if let Ok(guard) = streams.lock()
+        && let Some(flag) = guard.get(request_id)
+    {
+        flag.store(true, Ordering::Relaxed);
     }
 }
 

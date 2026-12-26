@@ -8,7 +8,7 @@ The UI is 100% English in a monochrome obsidian/graphite aesthetic with a matchi
 
 ## Quick Start
 
-1. Download **`Vise-v0.3.0-windows-x64.zip`** (or standalone `vise.exe` + `vise-cli.exe`) from the [Releases](https://github.com/neverzov1337/vise/releases/latest) page.
+1. Download **`Vise-v0.3.1-windows-x64.zip`** (or standalone `vise.exe` + `vise-cli.exe`) from the [Releases](https://github.com/neverzov1337/vise/releases/latest) page.
 2. Run `vise.exe`.
 3. Open **Settings -> Inference Engine** to pick your backend (or click **Update llama.cpp** to install the latest `ggml-org/llama.cpp` Vulkan build into `%LOCALAPPDATA%\Vise\bin`).
 4. Point Vise at any `.gguf` or `.basalt` folder (auto-scans `~/models`, `~/Downloads`, `~/.lmstudio/models`, `~/.magnitude/models`, `~/.cache/huggingface/hub`, `VISE_MODELS_DIR`, drive `:\models` roots, and custom folders).

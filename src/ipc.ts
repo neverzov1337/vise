@@ -179,6 +179,46 @@ export async function listEngineModels(baseUrl: string, apiKey?: string | null):
   return invoke<string[]>("list_engine_models", { baseUrl, apiKey: apiKey ?? null });
 }
 
+export async function proxyChatStream(
+  url: string,
+  apiKey: string | null | undefined,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  onChunk: (text: string) => void
+): Promise<void> {
+  const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const unlisten = await listen<{ requestId: string; text: string }>("chat-stream-chunk", (ev) => {
+    if (ev.payload.requestId === requestId) {
+      onChunk(ev.payload.text);
+    }
+  });
+  const onAbort = () => {
+    void invoke("cancel_chat_stream", { requestId }).catch(() => {});
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await invoke<void>("start_chat_stream", {
+      requestId,
+      url,
+      apiKey: apiKey ?? null,
+      body,
+    });
+  } catch (e) {
+    const msg = String(e);
+    if (msg.includes("__ABORTED__") || signal.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    const httpErr = new Error(msg);
+    httpErr.name = "HttpStatusError";
+    throw httpErr;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    unlisten();
+  }
+}
+
 export async function runFitParams(
   exePath: string,
   modelPath: string,

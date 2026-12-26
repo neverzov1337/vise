@@ -4,12 +4,13 @@ pub mod hardware;
 pub mod mcp;
 
 use engine::{
-    BenchResult, ChatAttachment, ChildProcesses, FitParamsResult, McpServerConfig,
+    BenchResult, ChatAttachment, ChatStreamMap, ChildProcesses, FitParamsResult, McpServerConfig,
     ProjectFileEntry, UserSettings, WorkspaceSearchHit,
 };
 use gguf::{LlmfitResponse, ModelSpec};
 use hardware::{GpuVramProbe, HardwareInfo, TelemetrySample};
 use mcp::{ExternalMcpToolResult, McpToolDescriptor};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use sysinfo::System;
@@ -17,6 +18,7 @@ use tauri::{AppHandle, Manager, RunEvent, State};
 
 struct AppState {
     procs: Arc<Mutex<ChildProcesses>>,
+    chat_streams: ChatStreamMap,
     telemetry_sys: Mutex<Option<System>>,
     gpu_probe: Mutex<Option<GpuVramProbe>>,
 }
@@ -195,6 +197,31 @@ async fn list_engine_models(base_url: String, api_key: Option<String>) -> Result
 }
 
 #[tauri::command]
+async fn start_chat_stream(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_id: String,
+    url: String,
+    api_key: Option<String>,
+    body: serde_json::Value,
+) -> Result<(), String> {
+    engine::stream_chat_completion(
+        app,
+        Arc::clone(&state.chat_streams),
+        request_id,
+        url,
+        api_key,
+        body,
+    )
+    .await
+}
+
+#[tauri::command]
+fn cancel_chat_stream(state: State<'_, AppState>, request_id: String) {
+    engine::cancel_chat_stream(&state.chat_streams, &request_id);
+}
+
+#[tauri::command]
 async fn run_llama_fit_params(
     exe_path: String,
     model_path: String,
@@ -313,6 +340,7 @@ pub fn run() {
     let procs = Arc::new(Mutex::new(ChildProcesses::default()));
     let state = AppState {
         procs: Arc::clone(&procs),
+        chat_streams: Arc::new(Mutex::new(HashMap::new())),
         telemetry_sys: Mutex::new(None),
         gpu_probe: Mutex::new(None),
     };
@@ -354,6 +382,8 @@ pub fn run() {
             check_server_health,
             check_health_url,
             list_engine_models,
+            start_chat_stream,
+            cancel_chat_stream,
             run_llama_fit_params,
             run_llama_bench,
             start_llama_quantize,
