@@ -4,10 +4,10 @@ import {
   ENGINE_META,
   makeId,
   resolveEngineBaseUrl,
-  resolveEnginePort,
   type DownloadProgress,
   type EngineKind,
   type HardwareInfo,
+  type MagnitudeModelEntry,
   type McpServerConfig,
   type TelemetrySample,
   type ThemeMode,
@@ -55,6 +55,9 @@ export const SettingsView: React.FC<{
   ) => void;
   onDownloadLlamaCpp: () => void;
   onFetchEngineModels: () => Promise<string[]>;
+  magnitudeModels?: MagnitudeModelEntry[];
+  magnitudeLoadingId?: string | null;
+  onLoadMagnitudeModel?: (entry: MagnitudeModelEntry) => void;
   onTestMcpServer: (server: McpServerConfig) => Promise<string>;
   onCopy: (text: string, label: string) => void;
   resolvedPaths: {
@@ -83,6 +86,9 @@ export const SettingsView: React.FC<{
   onPickBinary,
   onDownloadLlamaCpp,
   onFetchEngineModels,
+  magnitudeModels = [],
+  magnitudeLoadingId = null,
+  onLoadMagnitudeModel,
   onTestMcpServer,
   onCopy,
   resolvedPaths,
@@ -98,7 +104,6 @@ export const SettingsView: React.FC<{
 
   const activeEngine: EngineKind = settings.activeEngine ?? "llamacpp";
   const engineMeta = ENGINE_META[activeEngine];
-  const effectivePort = resolveEnginePort(activeEngine, settings.port);
   const apiEndpoint = resolveEngineBaseUrl(activeEngine, settings.port, settings.remoteBaseUrl);
 
   const copyWithTick = (key: string, text: string, label: string) => {
@@ -353,9 +358,41 @@ export const SettingsView: React.FC<{
               <div className="file-rows">
                 <BinaryRow role="Magnitude CLI" name="magnitude.exe" path={resolvedPaths.magnitude} onPick={() => onPickBinary("magnitudePath", "Select magnitude.exe")} />
               </div>
+              {magnitudeModels.length > 0 && (
+                <div className="file-rows">
+                  {magnitudeModels.map((m) => (
+                    <div key={m.modelId} className="file-row">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="binary-title-line">
+                          <span className="strong small">{m.displayName}</span>
+                          {m.quant && <span className="mono muted small">{m.quant}</span>}
+                          <span className={`mono small ${m.loaded ? "is-ok" : m.supported ? "muted" : "is-danger"}`}>
+                            {m.loaded ? "Loaded" : m.supported ? "Detected" : "Unsupported"}
+                          </span>
+                        </div>
+                        <div className="mono small muted truncate">
+                          {m.supported
+                            ? `${m.modelId}${m.estTps ? ` · ~${m.estTps.toFixed(1)} tok/s` : ""}`
+                            : m.unsupportedReason ?? "Not supported by Magnitude"}
+                        </div>
+                      </div>
+                      {m.supported && onLoadMagnitudeModel && (
+                        <button
+                          type="button"
+                          className={m.loaded ? "btn-outline is-sm" : "btn-solid is-sm"}
+                          disabled={magnitudeLoadingId === m.modelId}
+                          onClick={() => onLoadMagnitudeModel(m)}
+                        >
+                          {magnitudeLoadingId === m.modelId ? "Loading..." : m.loaded ? "Reload" : "Load"}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               <p className="field-hint">
-                API endpoint: <span className="mono">{apiEndpoint}</span> (port <span className="mono">{effectivePort}</span>). Install on Windows:{" "}
-                <span className="mono">irm https://magnitude.dev/install.ps1 | iex</span>
+                Vise auto-registers your model folders with Magnitude and loads compatible models automatically on start. Endpoint:{" "}
+                <span className="mono">{apiEndpoint}</span>.
               </p>
             </div>
           )}

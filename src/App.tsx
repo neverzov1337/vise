@@ -30,9 +30,12 @@ import {
   inspectGguf,
   isTauri,
   listEngineModels,
+  listOllamaModels,
   listProjectFiles,
   loadChats,
   loadSettings,
+  magnitudeLoadModel,
+  magnitudeSyncAndList,
   mcpCallTool,
   mcpListTools,
   openProjectFolder,
@@ -91,6 +94,7 @@ import {
   type HardwareInfo,
   type LaunchConfig,
   type LlmfitRecommendation,
+  type MagnitudeModelEntry,
   type McpServerConfig,
   type McpToolDescriptor,
   type ModelSpec,
@@ -224,6 +228,9 @@ export default function App() {
   const [serverLogs, setServerLogs] = useState<string[]>(initSnap?.logs ?? []);
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState("");
+  const [magnitudeModels, setMagnitudeModels] = useState<MagnitudeModelEntry[]>([]);
+  const [magnitudeLoadingId, setMagnitudeLoadingId] = useState<string | null>(null);
+  const magnitudeAutoLoadedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const serverStartGenRef = useRef(0);
   const serverProcessAliveRef = useRef(false);
@@ -484,6 +491,82 @@ export default function App() {
     [settings.notifyOnServerReady, showToast]
   );
 
+  const collectCandidateModelDirs = useCallback((): string[] => {
+    const set = new Set<string>();
+    for (const d of settings.extraModelDirs ?? []) {
+      const t = d.trim();
+      if (t) set.add(t);
+    }
+    for (const m of localModels) {
+      if (!m.filePath) continue;
+      const parts = m.filePath.split(/[\\/]/);
+      if (parts.length > 1) {
+        parts.pop();
+        const dir = parts.join("\\");
+        if (dir) set.add(dir);
+      }
+    }
+    return [...set];
+  }, [settings.extraModelDirs, localModels]);
+
+  const loadMagnitudeModelById = useCallback(
+    async (modelId: string, label?: string, ctxOverride?: number) => {
+      const exe = resolvedPaths.magnitude;
+      if (!exe) return false;
+      setMagnitudeLoadingId(modelId);
+      showToast(`Loading ${label ?? modelId} in Magnitude...`, false, undefined, 10000);
+      try {
+        await magnitudeLoadModel(exe, modelId, ctxOverride ?? config.ctxSize);
+        updateSettings({ remoteModelId: modelId });
+        const refreshed = await magnitudeSyncAndList(exe, collectCandidateModelDirs());
+        setMagnitudeModels(refreshed);
+        announceServerReady(label ?? modelId, effectivePort);
+        return true;
+      } catch (e) {
+        showToast(`Magnitude load failed: ${String(e)}`, true);
+        return false;
+      } finally {
+        setMagnitudeLoadingId(null);
+      }
+    },
+    [resolvedPaths.magnitude, config.ctxSize, collectCandidateModelDirs, updateSettings, announceServerReady, effectivePort, showToast]
+  );
+
+  const syncMagnitudeModels = useCallback(
+    async (autoLoadIfEmpty = false): Promise<MagnitudeModelEntry[]> => {
+      const exe = resolvedPaths.magnitude;
+      if (!exe) return [];
+      try {
+        const list = await magnitudeSyncAndList(exe, collectCandidateModelDirs());
+        setMagnitudeModels(list);
+        const runnable = list.filter((m) => m.supported);
+        const alreadyLoaded = runnable.find((m) => m.loaded);
+        if (alreadyLoaded) {
+          if (settings.remoteModelId !== alreadyLoaded.modelId) {
+            updateSettings({ remoteModelId: alreadyLoaded.modelId });
+          }
+          return list;
+        }
+        if (runnable.length > 0 && autoLoadIfEmpty) {
+          const normSel = selectedModel.name.toLowerCase().replace(/[^a-z0-9]/g, "");
+          const match =
+            runnable.find((m) => m.displayName.toLowerCase().replace(/[^a-z0-9]/g, "").includes(normSel)) ??
+            runnable.find((m) => m.modelId.toLowerCase().replace(/[^a-z0-9]/g, "").includes(normSel)) ??
+            runnable[0];
+          magnitudeAutoLoadedRef.current = true;
+          await loadMagnitudeModelById(match.modelId, match.displayName, config.ctxSize);
+        } else if (runnable.length > 0 && !settings.remoteModelId) {
+          updateSettings({ remoteModelId: runnable[0].modelId });
+        }
+        return list;
+      } catch (e) {
+        showToast(`Magnitude model scan failed: ${String(e)}`, true);
+        return [];
+      }
+    },
+    [resolvedPaths.magnitude, collectCandidateModelDirs, settings.remoteModelId, selectedModel.name, updateSettings, loadMagnitudeModelById, config.ctxSize, showToast]
+  );
+
   // Passive background health check across the active engine (llama.cpp, Basalt, Magnitude, Ollama, etc.).
   useEffect(() => {
     if (initSnap) return;
@@ -496,15 +579,29 @@ export default function App() {
           healthFailStreakRef.current = 0;
           if (!serverRunningRef.current) {
             setServerRunning(true);
-            announceServerReady(
-              activeEngine === "llamacpp" ? selectedModel.name : engineMeta.label,
-              effectivePort
-            );
+            if (activeEngine === "magnitude") {
+              void syncMagnitudeModels(!magnitudeAutoLoadedRef.current);
+            } else if (!engineMeta.managedBinary) {
+              void listEngineModels(activeBaseUrl, settings.remoteApiKey)
+                .then((ids) => {
+                  if (ids.length > 0 && !settings.remoteModelId) {
+                    updateSettings({ remoteModelId: ids[0] });
+                  }
+                })
+                .catch(() => {});
+              announceServerReady(engineMeta.label, effectivePort);
+            } else {
+              announceServerReady(
+                activeEngine === "llamacpp" ? selectedModel.name : engineMeta.label,
+                effectivePort
+              );
+            }
           }
         } else if (serverRunningRef.current) {
           healthFailStreakRef.current += 1;
           if (healthFailStreakRef.current >= 2) {
             setServerRunning(false);
+            magnitudeAutoLoadedRef.current = false;
             healthFailStreakRef.current = 0;
           }
         }
@@ -514,7 +611,7 @@ export default function App() {
       alive = false;
       window.clearInterval(id);
     };
-  }, [initSnap, activeHealthUrl, settings.remoteApiKey, activeEngine, engineMeta.label, effectivePort, selectedModel.name, announceServerReady]);
+  }, [initSnap, activeHealthUrl, activeBaseUrl, settings.remoteApiKey, settings.remoteModelId, activeEngine, engineMeta.label, engineMeta.managedBinary, effectivePort, selectedModel.name, announceServerReady, syncMagnitudeModels, updateSettings]);
 
   // Persist chats whenever updated
   useEffect(() => {
@@ -767,9 +864,16 @@ export default function App() {
   );
 
   const handleFetchEngineModels = useCallback(async (): Promise<string[]> => {
-    const ids = await listEngineModels(activeBaseUrl, settings.remoteApiKey);
+    if (activeEngine === "magnitude") {
+      const list = await syncMagnitudeModels(false);
+      return list.filter((m) => m.supported).map((m) => m.modelId);
+    }
+    const ids = await listEngineModels(activeBaseUrl, settings.remoteApiKey).catch(() => [] as string[]);
+    if (ids.length === 0 && activeEngine === "ollama") {
+      return listOllamaModels(resolvedPaths.ollama);
+    }
     return ids;
-  }, [activeBaseUrl, settings.remoteApiKey]);
+  }, [activeEngine, activeBaseUrl, settings.remoteApiKey, syncMagnitudeModels, resolvedPaths.ollama]);
 
   const handleStartServer = async () => {
     if (!engineMeta.managedBinary) {
@@ -858,20 +962,17 @@ export default function App() {
           setServerStarting(false);
           setServerStartElapsedSec(0);
           if (activeEngine === "magnitude") {
-            try {
-              const ids = await listEngineModels(activeBaseUrl, settings.remoteApiKey);
-              if (ids.length > 0 && !settings.remoteModelId) {
-                updateSettings({ remoteModelId: ids[0] });
-              } else if (ids.length === 0) {
-                showToast(
-                  "Magnitude is online with no loaded model yet. Run `magnitude models list` and `magnitude models load <id>`.",
-                  false,
-                  undefined,
-                  9000
-                );
-                return;
-              }
-            } catch {}
+            const list = await syncMagnitudeModels(true);
+            const runnable = list.filter((m) => m.supported);
+            if (runnable.length === 0) {
+              showToast(
+                "Magnitude is online, but no supported GGUF model was found in your folders.",
+                false,
+                undefined,
+                9000
+              );
+            }
+            return;
           }
           announceServerReady(readyLabel, effectivePort, elapsedSec);
           return;
@@ -1065,7 +1166,23 @@ export default function App() {
           stream: true,
         };
         if (activeEngine !== "llamacpp") {
-          const targetModel = settings.remoteModelId?.trim() || selectedModel.name;
+          let targetModel = settings.remoteModelId?.trim() || selectedModel.name;
+          if (activeEngine === "magnitude" && !targetModel.startsWith("local:") && !targetModel.startsWith("hf:")) {
+            const list = magnitudeModels.length > 0 ? magnitudeModels : await syncMagnitudeModels(false);
+            const runnable = list.filter((m) => m.supported);
+            const loaded = runnable.find((m) => m.loaded);
+            if (loaded) {
+              targetModel = loaded.modelId;
+            } else if (runnable.length > 0) {
+              const normSel = selectedModel.name.toLowerCase().replace(/[^a-z0-9]/g, "");
+              const match =
+                runnable.find((m) => m.displayName.toLowerCase().replace(/[^a-z0-9]/g, "").includes(normSel)) ??
+                runnable[0];
+              setStreamingText(`_Loading ${match.displayName} in Magnitude..._`);
+              await loadMagnitudeModelById(match.modelId, match.displayName, config.ctxSize);
+              targetModel = match.modelId;
+            }
+          }
           payloadBody.model = targetModel;
         }
         if (activeTools.length > 0) {
@@ -1924,6 +2041,9 @@ export default function App() {
                 });
               }}
               onFetchEngineModels={handleFetchEngineModels}
+              magnitudeModels={magnitudeModels}
+              magnitudeLoadingId={magnitudeLoadingId}
+              onLoadMagnitudeModel={(entry) => void loadMagnitudeModelById(entry.modelId, entry.displayName, config.ctxSize)}
               onTestMcpServer={handleTestMcpServer}
               onCopy={(text, label) =>
                 void navigator.clipboard.writeText(text).then(() => showToast(label))

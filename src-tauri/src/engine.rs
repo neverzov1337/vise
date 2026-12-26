@@ -571,6 +571,218 @@ pub async fn check_health_url(url: &str, api_key: Option<&str>) -> bool {
     matches!(req.send().await, Ok(r) if r.status().is_success())
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagnitudeModelEntry {
+    pub model_id: String,
+    pub display_name: String,
+    pub quant: String,
+    pub size_gb: f64,
+    pub loaded: bool,
+    pub est_tps: Option<f64>,
+    pub folder_path: Option<String>,
+    pub supported: bool,
+    pub unsupported_reason: Option<String>,
+}
+
+pub fn magnitude_sync_and_list(exe_path: &str, dirs: &[String]) -> Result<Vec<MagnitudeModelEntry>, String> {
+    for d in dirs {
+        let trimmed = d.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+            continue;
+        }
+        let mut add_cmd = Command::new(exe_path);
+        add_cmd.args(["models", "folders", "add", trimmed]);
+        #[cfg(windows)]
+        add_cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = add_cmd.output();
+    }
+
+    let mut cmd = Command::new(exe_path);
+    cmd.args(["models", "list", "--json"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run magnitude models list: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "magnitude models list failed.".to_string()
+        } else {
+            err
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_magnitude_models_json(&text)
+}
+
+pub fn parse_magnitude_models_json(raw: &str) -> Result<Vec<MagnitudeModelEntry>, String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Invalid JSON from magnitude models list: {e}"))?;
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            let model_id = item
+                .get("modelId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if model_id.is_empty() {
+                continue;
+            }
+            let display_name = item
+                .pointer("/presentation/displayName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&model_id)
+                .to_string();
+            let quant = item
+                .pointer("/servingState/metadata/quantization")
+                .or_else(|| item.pointer("/presentation/variantLabel"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let size_gb = item
+                .get("storageBytes")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                / (1024.0 * 1024.0 * 1024.0);
+            let res_tag = item
+                .pointer("/acquisitionState/residencyState/_tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unloaded");
+            let loaded = res_tag.eq_ignore_ascii_case("Loaded") || res_tag.eq_ignore_ascii_case("Active");
+            let est_tps = item
+                .pointer("/servingState/assessment/residency/performance/samples/0/estimatedTokensPerSecond")
+                .and_then(|v| v.as_f64());
+            let folder_path = item
+                .pointer("/origin/source/path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            out.push(MagnitudeModelEntry {
+                model_id,
+                display_name,
+                quant,
+                size_gb,
+                loaded,
+                est_tps,
+                folder_path,
+                supported: true,
+                unsupported_reason: None,
+            });
+        }
+    }
+    if let Some(arr) = val.get("unsupported").and_then(|v| v.as_array()) {
+        for item in arr {
+            let model_id = item
+                .get("modelId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if model_id.is_empty() {
+                continue;
+            }
+            let display_name = item
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&model_id)
+                .to_string();
+            let folder_path = item
+                .pointer("/origin/source/path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let reason = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            out.push(MagnitudeModelEntry {
+                model_id,
+                display_name,
+                quant: String::new(),
+                size_gb: 0.0,
+                loaded: false,
+                est_tps: None,
+                folder_path,
+                supported: false,
+                unsupported_reason: reason,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn magnitude_load_model(
+    app: &AppHandle,
+    exe_path: &str,
+    model_id: &str,
+    ctx_size: Option<u32>,
+) -> Result<(), String> {
+    if let Some(ctx) = ctx_size {
+        let mut ctx_cmd = Command::new(exe_path);
+        ctx_cmd.args(["models", "context", model_id, &ctx.to_string()]);
+        #[cfg(windows)]
+        ctx_cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = ctx_cmd.output();
+    }
+
+    let mut cmd = Command::new(exe_path);
+    cmd.args(["models", "load", model_id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let _ = app.emit("server-log", format!("[magnitude] loading {model_id}..."));
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run magnitude models load: {e}"))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let a = app.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = a.emit("server-log", line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let a = app.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = a.emit("server-log", line);
+            }
+        });
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Error waiting for magnitude models load: {e}"))?;
+    if !status.success() {
+        return Err(format!("magnitude models load exited with {status}"));
+    }
+    Ok(())
+}
+
+pub fn list_ollama_models(exe_path: Option<&str>) -> Vec<String> {
+    let bin = exe_path.unwrap_or("ollama");
+    let mut cmd = Command::new(bin);
+    cmd.arg("list");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|s| s.to_string())
+        .collect()
+}
+
 pub async fn fetch_openai_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -1147,6 +1359,37 @@ mod tests {
         assert!(read_project_file_safe(&root, &outside).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_magnitude_models_list_json() {
+        let raw = r#"{
+          "models": [{
+            "modelId": "local:qwen4-35b-a3b-iq2_m:abc123",
+            "presentation": { "displayName": "Qwen4 35B A3B", "variantLabel": "IQ3_XXS" },
+            "storageBytes": 26612994336,
+            "origin": { "source": { "path": "D:\\models" } },
+            "servingState": {
+              "metadata": { "quantization": "IQ3_XXS" },
+              "assessment": { "residency": { "performance": { "samples": [{ "estimatedTokensPerSecond": 1.41 }] } } }
+            },
+            "acquisitionState": { "residencyState": { "_tag": "Unloaded" } }
+          }],
+          "unsupported": [{
+            "modelId": "local:qwen3-8b:def456",
+            "displayName": "Qwen3 8B",
+            "origin": { "source": { "path": "D:\\models" } },
+            "detail": "no registered model family"
+          }]
+        }"#;
+        let list = parse_magnitude_models_json(raw).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].supported);
+        assert_eq!(list[0].model_id, "local:qwen4-35b-a3b-iq2_m:abc123");
+        assert!(!list[0].loaded);
+        assert!(list[0].est_tps.is_some());
+        assert!(!list[1].supported);
+        assert_eq!(list[1].unsupported_reason.as_deref(), Some("no registered model family"));
     }
 
     #[test]

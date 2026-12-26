@@ -4,8 +4,8 @@ pub mod hardware;
 pub mod mcp;
 
 use engine::{
-    BenchResult, ChatAttachment, ChatStreamMap, ChildProcesses, FitParamsResult, McpServerConfig,
-    ProjectFileEntry, UserSettings, WorkspaceSearchHit,
+    BenchResult, ChatAttachment, ChatStreamMap, ChildProcesses, FitParamsResult,
+    MagnitudeModelEntry, McpServerConfig, ProjectFileEntry, UserSettings, WorkspaceSearchHit,
 };
 use gguf::{LlmfitResponse, ModelSpec};
 use hardware::{GpuVramProbe, HardwareInfo, TelemetrySample};
@@ -197,6 +197,37 @@ async fn list_engine_models(base_url: String, api_key: Option<String>) -> Result
 }
 
 #[tauri::command]
+async fn magnitude_sync_and_list(
+    exe_path: String,
+    dirs: Vec<String>,
+) -> Result<Vec<MagnitudeModelEntry>, String> {
+    tokio::task::spawn_blocking(move || engine::magnitude_sync_and_list(&exe_path, &dirs))
+        .await
+        .map_err(|e| format!("Magnitude task error: {e}"))?
+}
+
+#[tauri::command]
+async fn magnitude_load_model(
+    app: AppHandle,
+    exe_path: String,
+    model_id: String,
+    ctx_size: Option<u32>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        engine::magnitude_load_model(&app, &exe_path, &model_id, ctx_size)
+    })
+    .await
+    .map_err(|e| format!("Magnitude load task error: {e}"))?
+}
+
+#[tauri::command]
+async fn list_ollama_models(exe_path: Option<String>) -> Vec<String> {
+    tokio::task::spawn_blocking(move || engine::list_ollama_models(exe_path.as_deref()))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 async fn start_chat_stream(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -382,6 +413,9 @@ pub fn run() {
             check_server_health,
             check_health_url,
             list_engine_models,
+            magnitude_sync_and_list,
+            magnitude_load_model,
+            list_ollama_models,
             start_chat_stream,
             cancel_chat_stream,
             run_llama_fit_params,

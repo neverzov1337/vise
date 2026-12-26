@@ -154,6 +154,18 @@ export interface DetectedTools {
   ollama?: string | null;
 }
 
+export interface MagnitudeModelEntry {
+  modelId: string;
+  displayName: string;
+  quant: string;
+  sizeGb: number;
+  loaded: boolean;
+  estTps: number | null;
+  folderPath: string | null;
+  supported: boolean;
+  unsupportedReason: string | null;
+}
+
 export interface HardwareInfo {
   cpuName: string;
   physicalCores: number;

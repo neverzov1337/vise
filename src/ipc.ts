@@ -10,6 +10,7 @@ import type {
   FitParamsResult,
   HardwareInfo,
   LlmfitResponse,
+  MagnitudeModelEntry,
   McpServerConfig,
   McpToolDescriptor,
   ModelSpec,
@@ -177,6 +178,32 @@ export async function checkHealthUrl(url: string, apiKey?: string | null): Promi
 export async function listEngineModels(baseUrl: string, apiKey?: string | null): Promise<string[]> {
   if (!isTauri()) return [];
   return invoke<string[]>("list_engine_models", { baseUrl, apiKey: apiKey ?? null });
+}
+
+export async function magnitudeSyncAndList(
+  exePath: string,
+  dirs: string[]
+): Promise<MagnitudeModelEntry[]> {
+  if (!isTauri()) return [];
+  return invoke<MagnitudeModelEntry[]>("magnitude_sync_and_list", { exePath, dirs });
+}
+
+export async function magnitudeLoadModel(
+  exePath: string,
+  modelId: string,
+  ctxSize?: number | null
+): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>("magnitude_load_model", {
+    exePath,
+    modelId,
+    ctxSize: ctxSize ?? null,
+  });
+}
+
+export async function listOllamaModels(exePath?: string | null): Promise<string[]> {
+  if (!isTauri()) return [];
+  return invoke<string[]>("list_ollama_models", { exePath: exePath ?? null });
 }
 
 export async function proxyChatStream(
