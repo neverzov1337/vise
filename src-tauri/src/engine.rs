@@ -1,0 +1,1052 @@
+use crate::hardware::vise_bin_dir;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+use tauri::{AppHandle, Emitter};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserSettings {
+    #[serde(default = "default_engine")]
+    pub active_engine: String,
+    #[serde(default)]
+    pub llama_server_path: Option<String>,
+    #[serde(default)]
+    pub llama_bench_path: Option<String>,
+    #[serde(default)]
+    pub llama_fit_params_path: Option<String>,
+    #[serde(default)]
+    pub llama_quantize_path: Option<String>,
+    #[serde(default)]
+    pub llmfit_path: Option<String>,
+    #[serde(default)]
+    pub basalt_path: Option<String>,
+    #[serde(default)]
+    pub magnitude_path: Option<String>,
+    #[serde(default)]
+    pub ollama_path: Option<String>,
+    #[serde(default)]
+    pub remote_base_url: Option<String>,
+    #[serde(default)]
+    pub remote_api_key: Option<String>,
+    #[serde(default)]
+    pub remote_model_id: Option<String>,
+    #[serde(default)]
+    pub extra_model_dirs: Vec<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default = "default_system_prompt")]
+    pub system_prompt: String,
+    #[serde(default = "default_temp")]
+    pub temperature: f64,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_true")]
+    pub notify_on_server_ready: bool,
+    #[serde(default)]
+    pub agent_tools_enabled: bool,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+fn default_true() -> bool { true }
+fn default_engine() -> String { "llamacpp".to_string() }
+
+fn default_system_prompt() -> String {
+    "You are a concise, precise local coding and technical assistant. Give direct, working answers.".to_string()
+}
+fn default_temp() -> f64 { 0.3 }
+fn default_max_tokens() -> u32 { 2048 }
+fn default_port() -> u16 { 8080 }
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            active_engine: default_engine(),
+            llama_server_path: None,
+            llama_bench_path: None,
+            llama_fit_params_path: None,
+            llama_quantize_path: None,
+            llmfit_path: None,
+            basalt_path: None,
+            magnitude_path: None,
+            ollama_path: None,
+            remote_base_url: None,
+            remote_api_key: None,
+            remote_model_id: None,
+            extra_model_dirs: Vec::new(),
+            theme: Some("dark".to_string()),
+            system_prompt: default_system_prompt(),
+            temperature: default_temp(),
+            max_tokens: default_max_tokens(),
+            port: default_port(),
+            notify_on_server_ready: true,
+            agent_tools_enabled: false,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachment {
+    pub name: String,
+    pub path: String,
+    pub content: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileEntry {
+    pub rel_path: String,
+    pub full_path: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchHit {
+    pub rel_path: String,
+    pub full_path: String,
+    pub line: usize,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub phase: String,
+    pub asset_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub done: bool,
+    pub error: Option<String>,
+    pub installed_dir: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuantizeProgressEvent {
+    pub current: u32,
+    pub total: u32,
+    pub pct: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchResult {
+    pub ok: bool,
+    pub label: String,
+    pub pp_tps: Option<f64>,
+    pub tg_tps: Option<f64>,
+    pub args: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FitParamsResult {
+    pub ok: bool,
+    pub ngl: Option<i32>,
+    pub n_cpu_moe: Option<u32>,
+    pub ctx_size: Option<u32>,
+    pub vram_model_mib: Option<u32>,
+    pub vram_kv_mib: Option<u32>,
+    pub vram_compute_mib: Option<u32>,
+    pub host_model_mib: Option<u32>,
+    pub host_compute_mib: Option<u32>,
+    pub raw_output: String,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ChildProcesses {
+    pub server: Option<Child>,
+    pub quantize: Option<Child>,
+}
+
+impl ChildProcesses {
+    pub fn kill_all(&mut self) {
+        if let Some(mut c) = self.server.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(mut c) = self.quantize.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn appdata_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("Vise")
+    } else {
+        PathBuf::from(".")
+    }
+}
+
+pub fn load_settings() -> UserSettings {
+    let path = appdata_dir().join("settings.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(settings: &UserSettings) -> Result<(), String> {
+    let dir = appdata_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Settings dir error: {e}"))?;
+    let json = serde_json::to_string_pretty(settings).map_err(|e| format!("JSON error: {e}"))?;
+    std::fs::write(dir.join("settings.json"), json).map_err(|e| format!("Write error: {e}"))
+}
+
+pub fn load_chats() -> serde_json::Value {
+    let path = appdata_dir().join("chats.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!([]))
+}
+
+pub fn save_chats(projects: &serde_json::Value) -> Result<(), String> {
+    let dir = appdata_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Chats dir error: {e}"))?;
+    let json = serde_json::to_string(projects).map_err(|e| format!("JSON error: {e}"))?;
+    std::fs::write(dir.join("chats.json"), json).map_err(|e| format!("Write error: {e}"))
+}
+
+pub fn read_attachment(path: &Path) -> Result<ChatAttachment, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Open error: {e}"))?;
+    let cap = 200_000usize;
+    let mut buf = vec![0u8; (meta.len() as usize).min(cap)];
+    let n = file.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+    buf.truncate(n);
+    let content = String::from_utf8_lossy(&buf).to_string();
+    Ok(ChatAttachment {
+        name: path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "file".to_string()),
+        path: path.to_string_lossy().to_string(),
+        content,
+        bytes: meta.len(),
+    })
+}
+
+pub fn list_project_files(root: &Path, query: Option<&str>, limit: usize) -> Vec<ProjectFileEntry> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let needle = query.unwrap_or("").trim().to_lowercase();
+    let mut out = Vec::new();
+    collect_project_files(root, root, 0, 4, &needle, limit, &mut out);
+    out.sort_by(|a, b| a.rel_path.len().cmp(&b.rel_path.len()).then_with(|| a.rel_path.cmp(&b.rel_path)));
+    out
+}
+
+fn collect_project_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    needle: &str,
+    limit: usize,
+    out: &mut Vec<ProjectFileEntry>,
+) {
+    if depth > max_depth || out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if matches!(
+                name,
+                ".git" | "node_modules" | "target" | "dist" | "build" | "__pycache__" | ".venv" | "venv" | ".next"
+            ) {
+                continue;
+            }
+            collect_project_files(root, &path, depth + 1, max_depth, needle, limit, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !needle.is_empty() && !rel_str.to_lowercase().contains(needle) {
+                continue;
+            }
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(ProjectFileEntry {
+                rel_path: rel_str,
+                full_path: path.to_string_lossy().to_string(),
+                bytes,
+            });
+        }
+    }
+}
+
+pub fn read_project_file_safe(root: &Path, file_path: &Path) -> Result<ChatAttachment, String> {
+    let canon_root = root.canonicalize().map_err(|e| format!("Invalid project folder: {e}"))?;
+    let canon_file = file_path.canonicalize().map_err(|e| format!("Invalid file path: {e}"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("File is outside the selected project folder.".to_string());
+    }
+    read_attachment(&canon_file)
+}
+
+pub fn search_project_text(root: &Path, query: &str, limit: usize) -> Vec<WorkspaceSearchHit> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || !root.is_dir() {
+        return Vec::new();
+    }
+    let files = list_project_files(root, None, 400);
+    let mut hits = Vec::new();
+    for entry in files {
+        if hits.len() >= limit {
+            break;
+        }
+        if entry.bytes > 512_000 {
+            continue;
+        }
+        let path = Path::new(&entry.full_path);
+        let Ok(bytes) = std::fs::read(path) else { continue; };
+        if bytes.iter().take(1024).any(|b| *b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let mut per_file = 0usize;
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                let preview: String = line.trim().chars().take(180).collect();
+                hits.push(WorkspaceSearchHit {
+                    rel_path: entry.rel_path.clone(),
+                    full_path: entry.full_path.clone(),
+                    line: idx + 1,
+                    preview,
+                });
+                per_file += 1;
+                if per_file >= 5 || hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    hits
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBeep(u_type: u32) -> i32;
+}
+
+pub fn send_native_notification(title: &str, body: &str) {
+    #[cfg(windows)]
+    {
+        let title_owned = xml_escape(title);
+        let body_owned = xml_escape(body);
+        thread::spawn(move || {
+            let script = format!(
+                "$ErrorActionPreference='Stop'; \
+                 try {{ \
+                   [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+                   [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+                   $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'); \
+                   if ($notifier.Setting -ne 'Enabled') {{ Write-Output 'DISABLED'; exit 2 }} \
+                   $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+                   $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{title_owned}</text><text>{body_owned}</text></binding></visual></toast>'); \
+                   $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+                   $notifier.Show($toast); \
+                   Write-Output 'SHOWN'; \
+                 }} catch {{ Write-Output 'FAILED'; exit 3 }}"
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let shown = matches!(cmd.output(), Ok(out) if out.status.success());
+            if !shown {
+                // Fall back to a subtle Windows asterisk chime when toast notifications are disabled.
+                unsafe {
+                    let _ = MessageBeep(0x0000_0040);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, body);
+    }
+}
+
+#[cfg(windows)]
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('\r', " ")
+        .replace('\n', " ")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err("Folder does not exist.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Could not open folder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Open folder is implemented for Windows.".to_string())
+    }
+}
+
+pub async fn check_health(port: u16) -> bool {
+    check_health_url(&format!("http://127.0.0.1:{port}/health"), None).await
+}
+
+pub async fn check_health_url(url: &str, api_key: Option<&str>) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1200))
+        .build()
+    else {
+        return false;
+    };
+    let mut req = client.get(url);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    matches!(req.send().await, Ok(r) if r.status().is_success())
+}
+
+pub async fn fetch_openai_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Base URL is empty.".to_string());
+    }
+    let models_url = format!("{trimmed}/models");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .map_err(|e| format!("HTTP init error: {e}"))?;
+    let mut req = client.get(&models_url);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach {models_url}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("GET {models_url} returned HTTP {status}"));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid JSON from {models_url}: {e}"))?;
+    let mut ids = Vec::new();
+    if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                ids.push(id.to_string());
+            }
+        }
+    } else if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").or_else(|| item.get("name")).and_then(|v| v.as_str()) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+pub fn spawn_server(
+    app: AppHandle,
+    procs: Arc<Mutex<ChildProcesses>>,
+    exe_path: String,
+    args: Vec<String>,
+) -> Result<(), String> {
+    spawn_server_with_env(app, procs, exe_path, args, Vec::new())
+}
+
+pub fn spawn_server_with_env(
+    app: AppHandle,
+    procs: Arc<Mutex<ChildProcesses>>,
+    exe_path: String,
+    args: Vec<String>,
+    env_vars: Vec<(String, String)>,
+) -> Result<(), String> {
+    let mut guard = procs.lock().map_err(|_| "Process lock poisoned.")?;
+    if let Some(mut existing) = guard.server.take() {
+        let _ = existing.kill();
+        let _ = existing.wait();
+    }
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in env_vars {
+        if !k.trim().is_empty() {
+            cmd.env(k, v);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn server ({exe_path}): {e}"))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let a = app.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                emit_tps_if_present(&a, &line);
+                let _ = a.emit("server-log", line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let a = app.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                emit_tps_if_present(&a, &line);
+                let _ = a.emit("server-log", line);
+            }
+        });
+    }
+
+    guard.server = Some(child);
+    drop(guard);
+
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_millis(350));
+        let mut g = match procs.lock() { Ok(g) => g, Err(_) => break };
+        let exited = match g.server.as_mut() {
+            Some(c) => match c.try_wait() {
+                Ok(Some(status)) => { g.server = None; Some(format!("{status}")) }
+                Ok(None) => None,
+                Err(e) => { g.server = None; Some(format!("error: {e}")) }
+            },
+            None => break,
+        };
+        drop(g);
+        if let Some(code) = exited {
+            let _ = app.emit("server-exit", code);
+            break;
+        }
+    });
+
+    Ok(())
+}
+
+pub fn stop_server(procs: &Arc<Mutex<ChildProcesses>>) -> Result<(), String> {
+    let mut guard = procs.lock().map_err(|_| "Process lock poisoned.")?;
+    if let Some(mut c) = guard.server.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    Ok(())
+}
+
+pub fn run_fit_params(
+    exe_path: &str,
+    model_path: &str,
+    ctx_size: u32,
+    target_mib: u32,
+    kv_type: &str,
+    flash_attn: bool,
+    single_slot: bool,
+) -> FitParamsResult {
+    let mut base_args = vec![
+        "-m".to_string(),
+        model_path.to_string(),
+        "-c".to_string(),
+        ctx_size.to_string(),
+        "-fitt".to_string(),
+        target_mib.to_string(),
+        "-fa".to_string(),
+        if flash_attn { "on" } else { "off" }.to_string(),
+    ];
+    if single_slot {
+        base_args.push("-np".to_string());
+        base_args.push("1".to_string());
+    }
+    if !kv_type.is_empty() && kv_type != "f16" {
+        base_args.push("-ctk".to_string());
+        base_args.push(kv_type.to_string());
+        base_args.push("-ctv".to_string());
+        base_args.push(kv_type.to_string());
+    }
+
+    let mut cmd = Command::new(exe_path);
+    cmd.args(&base_args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let arg_text = if stdout.trim().is_empty() {
+                stderr.as_str()
+            } else {
+                stdout.as_str()
+            };
+            let ngl = extract_flag_i32(arg_text, "-ngl")
+                .or_else(|| extract_flag_i32(arg_text, "--n-gpu-layers"));
+            let n_cpu_moe = extract_flag_u32(arg_text, "-ncmoe")
+                .or_else(|| extract_flag_u32(arg_text, "--n-cpu-moe"));
+            let ctx = extract_flag_u32(arg_text, "-c")
+                .or_else(|| extract_flag_u32(arg_text, "--ctx-size"));
+
+            let mut est = FitMemoryEstimate::default();
+            let mut fitp_out = String::new();
+            if out.status.success() {
+                let mut cmd2 = Command::new(exe_path);
+                cmd2.args(&base_args);
+                cmd2.args(["-fitp", "on"]);
+                #[cfg(windows)]
+                cmd2.creation_flags(CREATE_NO_WINDOW);
+                if let Ok(o2) = cmd2.output()
+                    && o2.status.success()
+                {
+                    fitp_out = String::from_utf8_lossy(&o2.stdout).to_string();
+                    est = parse_fit_print(&fitp_out);
+                }
+            }
+
+            let combined = if fitp_out.trim().is_empty() {
+                format!("{stdout}\n{stderr}").trim().to_string()
+            } else {
+                format!("{}\n{}", stdout.trim(), fitp_out.trim())
+            };
+
+            FitParamsResult {
+                ok: out.status.success(),
+                ngl,
+                n_cpu_moe,
+                ctx_size: ctx,
+                vram_model_mib: est.vram_model_mib,
+                vram_kv_mib: est.vram_kv_mib,
+                vram_compute_mib: est.vram_compute_mib,
+                host_model_mib: est.host_model_mib,
+                host_compute_mib: est.host_compute_mib,
+                raw_output: combined,
+                error: if out.status.success() { None } else { Some(stderr.trim().to_string()) },
+            }
+        }
+        Err(e) => FitParamsResult {
+            ok: false,
+            ngl: None,
+            n_cpu_moe: None,
+            ctx_size: None,
+            vram_model_mib: None,
+            vram_kv_mib: None,
+            vram_compute_mib: None,
+            host_model_mib: None,
+            host_compute_mib: None,
+            raw_output: String::new(),
+            error: Some(format!("Failed to execute llama-fit-params: {e}")),
+        },
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FitMemoryEstimate {
+    vram_model_mib: Option<u32>,
+    vram_kv_mib: Option<u32>,
+    vram_compute_mib: Option<u32>,
+    host_model_mib: Option<u32>,
+    host_compute_mib: Option<u32>,
+}
+
+fn parse_fit_print(stdout: &str) -> FitMemoryEstimate {
+    let mut est = FitMemoryEstimate::default();
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let (Ok(model), Ok(kv), Ok(comp)) = (
+            cols[1].parse::<u32>(),
+            cols[2].parse::<u32>(),
+            cols[3].parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if cols[0].eq_ignore_ascii_case("host") {
+            est.host_model_mib = Some(model);
+            est.host_compute_mib = Some(comp);
+        } else {
+            est.vram_model_mib = Some(est.vram_model_mib.unwrap_or(0) + model);
+            est.vram_kv_mib = Some(est.vram_kv_mib.unwrap_or(0) + kv);
+            est.vram_compute_mib = Some(est.vram_compute_mib.unwrap_or(0) + comp);
+        }
+    }
+    est
+}
+
+fn extract_flag_i32(text: &str, flag: &str) -> Option<i32> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for i in 0..tokens.len().saturating_sub(1) {
+        if tokens[i] == flag {
+            let cleaned = tokens[i + 1].trim_matches(|c: char| !c.is_ascii_digit() && c != '-');
+            if let Ok(v) = cleaned.parse::<i32>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn extract_flag_u32(text: &str, flag: &str) -> Option<u32> {
+    extract_flag_i32(text, flag).and_then(|v| u32::try_from(v).ok())
+}
+
+pub fn run_bench(exe_path: &str, label: String, mut args: Vec<String>) -> BenchResult {
+    let mut display_args = args.clone();
+    // Strip verbose model path from display table.
+    if let Some(m_idx) = display_args.iter().position(|a| a == "-m")
+        && m_idx + 1 < display_args.len()
+    {
+        display_args.drain(m_idx..=m_idx + 1);
+    }
+
+    args.push("-o".to_string());
+    args.push("json".to_string());
+
+    let mut cmd = Command::new(exe_path);
+    cmd.args(&args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut pp_tps = None;
+            let mut tg_tps = None;
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+                for row in arr {
+                    let avg = row.get("avg_ts").and_then(|v| v.as_f64());
+                    let n_prompt = row.get("n_prompt").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let n_gen = row.get("n_gen").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if n_prompt > 0 && n_gen == 0 { pp_tps = avg; }
+                    if n_gen > 0 && n_prompt == 0 { tg_tps = avg; }
+                }
+            }
+            BenchResult { ok: true, label, pp_tps, tg_tps, args: display_args, error: None }
+        }
+        Ok(out) => BenchResult {
+            ok: false,
+            label,
+            pp_tps: None,
+            tg_tps: None,
+            args: display_args,
+            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        },
+        Err(e) => BenchResult {
+            ok: false,
+            label,
+            pp_tps: None,
+            tg_tps: None,
+            args: display_args,
+            error: Some(format!("Failed to run llama-bench: {e}")),
+        },
+    }
+}
+
+pub fn spawn_quantize(
+    app: AppHandle,
+    procs: Arc<Mutex<ChildProcesses>>,
+    exe_path: String,
+    args: Vec<String>,
+) -> Result<(), String> {
+    let mut guard = procs.lock().map_err(|_| "Process lock poisoned.")?;
+    if guard.quantize.is_some() {
+        return Err("Quantization is already running.".to_string());
+    }
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn llama-quantize: {e}"))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let a = app.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(ev) = parse_quantize_progress(&line) {
+                    let _ = a.emit("quantize-progress", ev);
+                }
+                let _ = a.emit("quantize-log", line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let a = app.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(ev) = parse_quantize_progress(&line) {
+                    let _ = a.emit("quantize-progress", ev);
+                }
+                let _ = a.emit("quantize-log", line);
+            }
+        });
+    }
+
+    guard.quantize = Some(child);
+    drop(guard);
+
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_millis(300));
+        let mut g = match procs.lock() { Ok(g) => g, Err(_) => break };
+        let exited = match g.quantize.as_mut() {
+            Some(c) => match c.try_wait() {
+                Ok(Some(status)) => { g.quantize = None; Some(status.success()) }
+                Ok(None) => None,
+                Err(_) => { g.quantize = None; Some(false) }
+            },
+            None => break,
+        };
+        drop(g);
+        if let Some(ok) = exited {
+            let _ = app.emit("quantize-exit", ok);
+            break;
+        }
+    });
+
+    Ok(())
+}
+
+pub fn stop_quantize(procs: &Arc<Mutex<ChildProcesses>>) -> Result<(), String> {
+    let mut guard = procs.lock().map_err(|_| "Process lock poisoned.")?;
+    if let Some(mut c) = guard.quantize.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    Ok(())
+}
+
+fn emit_tps_if_present(app: &AppHandle, line: &str) {
+    let lower = line.to_lowercase();
+    if lower.contains("eval time") && lower.contains("tokens per second") && !lower.contains("prompt eval")
+        && let Some(idx) = lower.find("tokens per second")
+        && let Some(num) = line[..idx].trim().split_whitespace().last()
+        && let Ok(val) = num.parse::<f64>()
+    {
+        let _ = app.emit("server-tps", val);
+    }
+}
+
+pub fn parse_quantize_progress(line: &str) -> Option<QuantizeProgressEvent> {
+    let open = line.find('[')?;
+    let close = line[open..].find(']')? + open;
+    let inside = &line[open + 1..close];
+    let (left, right) = inside.split_once('/')?;
+    let current: u32 = left.trim().parse().ok()?;
+    let total: u32 = right.trim().parse().ok()?;
+    if total == 0 || current > total { return None; }
+    Some(QuantizeProgressEvent { current, total, pct: (current as f32 / total as f32) * 100.0 })
+}
+
+pub async fn download_llamacpp_vulkan(app: AppHandle) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Vise-Desktop/0.3")
+        .build()
+        .map_err(|e| format!("HTTP init error: {e}"))?;
+
+    let _ = app.emit("download-progress", DownloadProgress {
+        phase: "Fetching latest ggml-org/llama.cpp release...".to_string(),
+        asset_name: String::new(), downloaded_bytes: 0, total_bytes: 0, done: false, error: None, installed_dir: None,
+    });
+
+    let release: serde_json::Value = client
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+        .send().await.map_err(|e| format!("GitHub API error: {e}"))?
+        .error_for_status().map_err(|e| format!("GitHub HTTP error: {e}"))?
+        .json().await.map_err(|e| format!("GitHub JSON error: {e}"))?;
+
+    let assets = release.get("assets").and_then(|v| v.as_array())
+        .ok_or_else(|| "No release assets found.".to_string())?;
+    let asset = assets.iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.ends_with("-bin-win-vulkan-x64.zip")))
+        .ok_or_else(|| "No *-bin-win-vulkan-x64.zip asset found.".to_string())?;
+
+    let asset_name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("llama-vulkan.zip").to_string();
+    let dl_url = asset.get("browser_download_url").and_then(|u| u.as_str()).ok_or_else(|| "Missing asset URL.".to_string())?.to_string();
+    let expected_size = asset.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+
+    let bin_dir = vise_bin_dir();
+    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("Create bin dir error: {e}"))?;
+    let zip_path = bin_dir.join(&asset_name);
+
+    let resp = client.get(&dl_url).send().await.map_err(|e| format!("Download failed: {e}"))?
+        .error_for_status().map_err(|e| format!("Download HTTP error: {e}"))?;
+    let total_bytes = resp.content_length().unwrap_or(expected_size);
+    let mut file = std::fs::File::create(&zip_path).map_err(|e| format!("Create zip error: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("Stream interrupted: {e}"))?;
+        file.write_all(&bytes).map_err(|e| format!("Write error: {e}"))?;
+        downloaded += bytes.len() as u64;
+        if last_emit.elapsed().as_millis() >= 120 || downloaded == total_bytes {
+            last_emit = Instant::now();
+            let _ = app.emit("download-progress", DownloadProgress {
+                phase: "Downloading Vulkan build...".to_string(),
+                asset_name: asset_name.clone(), downloaded_bytes: downloaded, total_bytes, done: false, error: None, installed_dir: None,
+            });
+        }
+    }
+    drop(file);
+
+    let _ = app.emit("download-progress", DownloadProgress {
+        phase: "Extracting binaries...".to_string(),
+        asset_name: asset_name.clone(), downloaded_bytes: downloaded, total_bytes, done: false, error: None, installed_dir: None,
+    });
+
+    let bin_clone = bin_dir.clone();
+    let zip_clone = zip_path.clone();
+    tokio::task::spawn_blocking(move || extract_flat_safe(&zip_clone, &bin_clone))
+        .await.map_err(|e| format!("Extract thread error: {e}"))??;
+    let _ = std::fs::remove_file(&zip_path);
+    let installed_str = bin_dir.to_string_lossy().to_string();
+
+    let _ = app.emit("download-progress", DownloadProgress {
+        phase: "Done".to_string(), asset_name, downloaded_bytes: downloaded, total_bytes, done: true, error: None, installed_dir: Some(installed_str.clone()),
+    });
+    Ok(installed_str)
+}
+
+fn extract_flat_safe(zip_path: &Path, target_dir: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path).map_err(|e| format!("Open zip error: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("Zip entry error: {e}"))?;
+        if entry.is_dir() { continue; }
+        let enclosed = entry.enclosed_name().ok_or_else(|| "Unsafe path in zip.".to_string())?;
+        if enclosed.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_))) {
+            return Err("Unsafe path in zip.".to_string());
+        }
+        let Some(fname) = enclosed.file_name() else { continue; };
+        let out_path = target_dir.join(fname);
+        let mut out_file = std::fs::File::create(&out_path).map_err(|e| format!("Extract error: {e}"))?;
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).map_err(|e| format!("Read zip entry error: {e}"))?;
+        out_file.write_all(&buf).map_err(|e| format!("Write extracted file error: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_llama_quantize_tensor_progress() {
+        let ev = parse_quantize_progress("[  42/ 291] blk.5.attn_q.weight - [ 4096, 4096]").unwrap();
+        assert_eq!(ev.current, 42);
+        assert_eq!(ev.total, 291);
+        assert!(parse_quantize_progress("[10/0]").is_none());
+    }
+
+    #[test]
+    fn extracts_fit_params_flags() {
+        let out = "suggested: -ngl 36 -ncmoe 12 -c 16384";
+        assert_eq!(extract_flag_i32(out, "-ngl"), Some(36));
+        assert_eq!(extract_flag_u32(out, "-ncmoe"), Some(12));
+        assert_eq!(extract_flag_u32(out, "-c"), Some(16384));
+
+        // Real b13638 llama-fit-params output when the whole model fits on GPU.
+        assert_eq!(extract_flag_i32("-c 16384 -ngl -1", "-ngl"), Some(-1));
+        assert_eq!(extract_flag_u32("-c 16384 -ngl -1", "-c"), Some(16384));
+    }
+
+    #[test]
+    fn parses_fit_print_memory_table() {
+        let stdout = "Vulkan0 4455 1226 344 \nHost 333 0 48 \n";
+        let est = parse_fit_print(stdout);
+        assert_eq!(est.vram_model_mib, Some(4455));
+        assert_eq!(est.vram_kv_mib, Some(1226));
+        assert_eq!(est.vram_compute_mib, Some(344));
+        assert_eq!(est.host_model_mib, Some(333));
+        assert_eq!(est.host_compute_mib, Some(48));
+    }
+
+    #[test]
+    fn project_file_reader_blocks_escape_paths() {
+        let base = std::env::temp_dir().join("vise_proj_sec_test");
+        let root = base.join("workspace");
+        let outside = base.join("secret.txt");
+        let inside = root.join("main.rs");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&inside, "fn main() {}").unwrap();
+        std::fs::write(&outside, "nope").unwrap();
+
+        let files = list_project_files(&root, Some("main"), 10);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, "main.rs");
+        assert!(read_project_file_safe(&root, &inside).is_ok());
+        assert!(read_project_file_safe(&root, &outside).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_search_finds_matches_and_skips_ignored_dirs() {
+        let base = std::env::temp_dir().join("vise_search_test");
+        let root = base.join("ws");
+        let ignored = root.join("node_modules");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ignored).unwrap();
+        std::fs::write(root.join("app.ts"), "export const magicNeedle = 42;\n").unwrap();
+        std::fs::write(ignored.join("dep.ts"), "export const magicNeedle = 99;\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"magicNeedle\0binary").unwrap();
+
+        let hits = search_project_text(&root, "MAGICNEEDLE", 20);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rel_path, "app.ts");
+        assert_eq!(hits[0].line, 1);
+        assert!(search_project_text(&root, "   ", 10).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

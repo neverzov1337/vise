@@ -1,0 +1,14 @@
+node_modules/
+dist/
+src-tauri/target/
+*.gguf
+*.basalt
+*.bin
+*.log
+*.tmp
+.env
+.env.*
+chats.json
+settings.json
+.DS_Store
+Thumbs.db

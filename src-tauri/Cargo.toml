@@ -1,0 +1,31 @@
+[package]
+name = "vise"
+version = "0.3.0"
+edition = "2024"
+description = "Vise: native LLM memory caliper and llama.cpp squeeze-launcher"
+
+[lib]
+name = "vise_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "vise"
+path = "src/main.rs"
+
+[[bin]]
+name = "vise-cli"
+path = "src/bin/vise-cli.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.40.5"
+rfd = "0.17.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
