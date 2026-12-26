@@ -71,12 +71,15 @@ pub struct UserSettings {
     pub notify_on_server_ready: bool,
     #[serde(default)]
     pub agent_tools_enabled: bool,
+    #[serde(default = "default_agent_mode")]
+    pub agent_mode: String,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
 fn default_true() -> bool { true }
 fn default_engine() -> String { "llamacpp".to_string() }
+fn default_agent_mode() -> String { "ask".to_string() }
 
 fn default_system_prompt() -> String {
     "You are a concise, precise local coding and technical assistant. Give direct, working answers.".to_string()
@@ -108,6 +111,7 @@ impl Default for UserSettings {
             port: default_port(),
             notify_on_server_ready: true,
             agent_tools_enabled: false,
+            agent_mode: default_agent_mode(),
             mcp_servers: Vec::new(),
         }
     }

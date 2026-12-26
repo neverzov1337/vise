@@ -4,6 +4,14 @@ export type Backend = "Vulkan" | "CUDA" | "ROCm/HIP" | "CPU";
 export type KvType = "f16" | "f8_e4m3" | "q8_0" | "q4_0";
 export type SqueezePreset = "fast" | "balanced" | "max_ctx" | "squeeze";
 export type SpecType = "none" | "draft-mtp" | "draft-dflash" | "draft-dflash2" | "ngram-mod";
+export type AgentMode = "ask" | "plan" | "review" | "auto";
+
+export const AGENT_MODE_META: Record<AgentMode, { label: string; desc: string }> = {
+  ask: { label: "Ask", desc: "Chat only, no file or tool calls" },
+  plan: { label: "Plan", desc: "Read project files and propose a plan" },
+  review: { label: "Review", desc: "Edit files with Allow / Deny diff preview" },
+  auto: { label: "Auto", desc: "Auto-apply file edits inside project folder" },
+};
 export type EngineKind =
   | "llamacpp"
   | "basalt"
@@ -253,6 +261,7 @@ export interface ToolCallRecord {
   added?: number;
   removed?: number;
   diffLines?: string[];
+  autoApplied?: boolean;
 }
 
 export interface UserSettings {
@@ -276,6 +285,7 @@ export interface UserSettings {
   port: number;
   notifyOnServerReady?: boolean;
   agentToolsEnabled?: boolean;
+  agentMode?: AgentMode;
   mcpServers?: McpServerConfig[];
 }
 

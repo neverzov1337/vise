@@ -2009,6 +2009,27 @@ svg { flex-shrink: 0; display: block; }
   color: var(--ink-3);
 }
 
+.popover.is-mode {
+  right: 120px;
+}
+
+.mode-badge-auto {
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+}
+
+.tools-toggle-btn.is-auto-mode {
+  color: var(--warn);
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
 .inline-banner.is-neutral {
   color: var(--ink-2);
   border-color: var(--line-strong);

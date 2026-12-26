@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AGENT_MODE_META,
   formatRelativeTime,
   PRESET_META,
+  type AgentMode,
   type ChatAttachment,
   type ChatMessage,
   type ChatThread,
@@ -101,7 +103,7 @@ const ToolCallsList: React.FC<{ calls: ToolCallRecord[] }> = ({ calls }) => {
                 )}
               </span>
               <span className={`tool-call-status mono ${tc.ok ? "is-ok" : "is-danger"}`}>
-                {tc.ok ? "ok" : "denied/error"}
+                {tc.ok ? (tc.autoApplied ? "auto" : "ok") : "denied/error"}
               </span>
               <IconChevronDown size={16} className={isOpen ? "is-rot" : ""} />
             </button>
@@ -187,9 +189,11 @@ export const ChatView: React.FC<{
   attachments: ChatAttachment[];
   projectRoot?: string | null;
   agentToolsEnabled?: boolean;
+  agentMode?: AgentMode;
   activeToolCount?: number;
   hasExternalMcp?: boolean;
   paletteOpen?: boolean;
+  onSelectAgentMode?: (mode: AgentMode) => void;
   onToggleAgentTools?: () => void;
   onSearchProjectFiles?: (query: string) => Promise<ProjectFileEntry[]>;
   onAttachProjectFile?: (fullPath: string) => Promise<void>;
@@ -222,9 +226,11 @@ export const ChatView: React.FC<{
   attachments,
   projectRoot,
   agentToolsEnabled = false,
+  agentMode,
   activeToolCount = 0,
   hasExternalMcp = false,
   paletteOpen = false,
+  onSelectAgentMode,
   onToggleAgentTools,
   onSearchProjectFiles,
   onAttachProjectFile,
@@ -256,6 +262,7 @@ export const ChatView: React.FC<{
   };
   const [modelOpen, setModelOpen] = useState(modelMenuInitialOpen);
   const [presetOpen, setPresetOpen] = useState(false);
+  const [modeOpen, setModeOpen] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [mentionFiles, setMentionFiles] = useState<ProjectFileEntry[]>([]);
@@ -266,10 +273,13 @@ export const ChatView: React.FC<{
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const modelBtnRef = useRef<HTMLButtonElement>(null);
   const presetBtnRef = useRef<HTMLButtonElement>(null);
+  const modeBtnRef = useRef<HTMLButtonElement>(null);
   const modelPopoverRef = useRef<HTMLDivElement>(null);
   const presetPopoverRef = useRef<HTMLDivElement>(null);
+  const modePopoverRef = useRef<HTMLDivElement>(null);
   const slashPopoverRef = useRef<HTMLDivElement>(null);
   const mentionPopoverRef = useRef<HTMLDivElement>(null);
+  const effectiveMode: AgentMode = agentMode ?? (agentToolsEnabled ? "review" : "ask");
 
   const userTurns = chat.messages.filter((m) => m.role === "user");
   const showSlash = input.startsWith("/") && !input.includes(" ") && !slashDismissed;
@@ -349,6 +359,7 @@ export const ChatView: React.FC<{
     if (paletteOpen) {
       setModelOpen(false);
       setPresetOpen(false);
+      setModeOpen(false);
     }
   }, [paletteOpen]);
 
@@ -369,6 +380,13 @@ export const ChatView: React.FC<{
         !presetBtnRef.current?.contains(target)
       ) {
         setPresetOpen(false);
+      }
+      if (
+        modeOpen &&
+        !modePopoverRef.current?.contains(target) &&
+        !modeBtnRef.current?.contains(target)
+      ) {
+        setModeOpen(false);
       }
       if (
         !slashDismissed &&
@@ -395,6 +413,10 @@ export const ChatView: React.FC<{
         e.preventDefault();
         setPresetOpen(false);
         presetBtnRef.current?.focus();
+      } else if (modeOpen) {
+        e.preventDefault();
+        setModeOpen(false);
+        modeBtnRef.current?.focus();
       } else if (showSlash && slashMatches.length > 0) {
         e.preventDefault();
         setSlashDismissed(true);
@@ -409,7 +431,7 @@ export const ChatView: React.FC<{
       window.removeEventListener("pointerdown", onClickOutside);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [modelOpen, presetOpen, showSlash, slashMatches.length, showMention, slashDismissed, mentionDismissed]);
+  }, [modelOpen, presetOpen, modeOpen, showSlash, slashMatches.length, showMention, slashDismissed, mentionDismissed]);
 
   const submit = () => {
     const trimmed = input.trim();
@@ -743,6 +765,40 @@ export const ChatView: React.FC<{
             </div>
           )}
 
+          {modeOpen && (
+            <div ref={modePopoverRef} className="popover is-preset is-mode" role="menu" aria-label="Agent mode">
+              <div className="popover-head">AGENT MODE</div>
+              {(Object.keys(AGENT_MODE_META) as AgentMode[]).map((key) => {
+                const meta = AGENT_MODE_META[key];
+                const active = key === effectiveMode;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`popover-item ${active ? "is-active" : ""}`}
+                    onClick={() => {
+                      if (onSelectAgentMode) {
+                        onSelectAgentMode(key);
+                      } else if (onToggleAgentTools) {
+                        onToggleAgentTools();
+                      }
+                      setModeOpen(false);
+                    }}
+                  >
+                    <div className="popover-model-copy">
+                      <span className="popover-model-name">
+                        {meta.label}
+                        {key === "auto" && <span className="mode-badge-auto mono">AUTO</span>}
+                      </span>
+                      <span className="popover-desc">{meta.desc}</span>
+                    </div>
+                    {active && <IconCheck size={16} />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {presetOpen && (
             <div ref={presetPopoverRef} className="popover is-preset" role="menu" aria-label="Speed preset">
               {(Object.keys(PRESET_META) as SqueezePreset[]).map((key) => {
@@ -802,6 +858,7 @@ export const ChatView: React.FC<{
               onFocus={() => {
                 setModelOpen(false);
                 setPresetOpen(false);
+                setModeOpen(false);
               }}
               onChange={(e) => {
                 setInput(e.target.value);
@@ -837,6 +894,7 @@ export const ChatView: React.FC<{
                   aria-expanded={modelOpen}
                   onClick={() => {
                     setPresetOpen(false);
+                    setModeOpen(false);
                     setModelOpen((v) => !v);
                   }}
                 >
@@ -847,24 +905,25 @@ export const ChatView: React.FC<{
               </div>
 
               <div className="composer-right">
-                {onToggleAgentTools && (agentToolsEnabled || projectRoot || activeToolCount > 0 || hasExternalMcp) && (
+                {(onSelectAgentMode || onToggleAgentTools) && (
                   <button
+                    ref={modeBtnRef}
                     type="button"
-                    className={`preset-btn tools-toggle-btn ${agentToolsEnabled ? "is-open" : ""}`}
-                    aria-pressed={agentToolsEnabled}
-                    title={
-                      agentToolsEnabled
-                        ? `Agent tools ON (${activeToolCount} available)`
-                        : "Enable workspace & MCP tools"
-                    }
+                    className={`preset-btn tools-toggle-btn ${modeOpen || effectiveMode !== "ask" ? "is-open" : ""} ${effectiveMode === "auto" ? "is-auto-mode" : ""}`}
+                    aria-haspopup="menu"
+                    aria-expanded={modeOpen}
+                    title={`Mode: ${AGENT_MODE_META[effectiveMode].label} - ${AGENT_MODE_META[effectiveMode].desc}${activeToolCount > 0 ? ` (${activeToolCount} tools)` : ""}${hasExternalMcp ? " · MCP" : ""}`}
                     onClick={() => {
                       setModelOpen(false);
                       setPresetOpen(false);
-                      onToggleAgentTools();
+                      setModeOpen((v) => !v);
                     }}
                   >
                     <IconWrench size={16} />
-                    <span>Tools{agentToolsEnabled && activeToolCount > 0 ? ` ${activeToolCount}` : ""}</span>
+                    <span>
+                      {AGENT_MODE_META[effectiveMode].label}
+                      {effectiveMode !== "ask" && activeToolCount > 0 ? ` ${activeToolCount}` : ""}
+                    </span>
                   </button>
                 )}
 
@@ -876,6 +935,7 @@ export const ChatView: React.FC<{
                   aria-expanded={presetOpen}
                   onClick={() => {
                     setModelOpen(false);
+                    setModeOpen(false);
                     setPresetOpen((v) => !v);
                   }}
                 >

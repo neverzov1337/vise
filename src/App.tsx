@@ -66,6 +66,7 @@ import {
   windowControls,
 } from "./ipc";
 import {
+  AGENT_MODE_META,
   applyPreset,
   autoClampConfig,
   buildMcpConfigJson,
@@ -84,6 +85,7 @@ import {
   resolveEngineBaseUrl,
   resolveEngineHealthUrl,
   resolveEnginePort,
+  type AgentMode,
   type Backend,
   type BenchResult,
   type ChatAttachment,
@@ -136,6 +138,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   port: 8080,
   notifyOnServerReady: true,
   agentToolsEnabled: false,
+  agentMode: "ask",
   mcpServers: [],
 };
 
@@ -452,10 +455,13 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const agentMode: AgentMode =
+    settings.agentMode ?? (settings.agentToolsEnabled ? "review" : "ask");
+
   // Load tools from enabled external MCP servers whenever agent tools are active.
   useEffect(() => {
     const enabled = (settings.mcpServers ?? []).filter((s) => s.enabled && s.command.trim());
-    if (!settings.agentToolsEnabled || enabled.length === 0) {
+    if (agentMode === "ask" || enabled.length === 0) {
       setExternalTools([]);
       return;
     }
@@ -473,7 +479,7 @@ export default function App() {
       if (alive) setExternalTools(groups.flat());
     });
     return () => { alive = false; };
-  }, [settings.agentToolsEnabled, settings.mcpServers]);
+  }, [agentMode, settings.mcpServers]);
 
   // Helper to announce server readiness (in-app toast + taskbar flash + title + Windows notification/chime).
   const announceServerReady = useCallback(
@@ -1069,7 +1075,8 @@ export default function App() {
 
   const buildActiveTools = useCallback(() => {
     const defs: Array<{ type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }> = [];
-    if (!settings.agentToolsEnabled) return defs;
+    if (agentMode === "ask") return defs;
+    const allowWrite = agentMode === "review" || agentMode === "auto";
     if (activeProject.rootPath) {
       defs.push(
         {
@@ -1106,54 +1113,58 @@ export default function App() {
               required: ["query"],
             },
           },
-        },
-        {
-          type: "function",
-          function: {
-            name: "write_file",
-            description: "Create or overwrite a file inside the linked project folder. User approves diff first.",
-            parameters: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "Relative path inside project folder" },
-                content: { type: "string", description: "Full file content" },
-              },
-              required: ["path", "content"],
-            },
-          },
-        },
-        {
-          type: "function",
-          function: {
-            name: "edit_file",
-            description: "Replace an exact text snippet inside an existing project file. User approves diff first.",
-            parameters: {
-              type: "object",
-              properties: {
-                path: { type: "string", description: "Relative path inside project folder" },
-                target: { type: "string", description: "Exact existing text to replace" },
-                replacement: { type: "string", description: "Replacement text" },
-              },
-              required: ["path", "target", "replacement"],
-            },
-          },
-        },
-        {
-          type: "function",
-          function: {
-            name: "move_file",
-            description: "Move or rename a file inside the linked project folder. User approves first.",
-            parameters: {
-              type: "object",
-              properties: {
-                from: { type: "string", description: "Source relative path" },
-                to: { type: "string", description: "Destination relative path" },
-              },
-              required: ["from", "to"],
-            },
-          },
         }
       );
+      if (allowWrite) {
+        defs.push(
+          {
+            type: "function",
+            function: {
+              name: "write_file",
+              description: "Create or overwrite a file inside the linked project folder.",
+              parameters: {
+                type: "object",
+                properties: {
+                  path: { type: "string", description: "Relative path inside project folder" },
+                  content: { type: "string", description: "Full file content" },
+                },
+                required: ["path", "content"],
+              },
+            },
+          },
+          {
+            type: "function",
+            function: {
+              name: "edit_file",
+              description: "Replace an exact text snippet inside an existing project file.",
+              parameters: {
+                type: "object",
+                properties: {
+                  path: { type: "string", description: "Relative path inside project folder" },
+                  target: { type: "string", description: "Exact existing text to replace" },
+                  replacement: { type: "string", description: "Replacement text" },
+                },
+                required: ["path", "target", "replacement"],
+              },
+            },
+          },
+          {
+            type: "function",
+            function: {
+              name: "move_file",
+              description: "Move or rename a file inside the linked project folder.",
+              parameters: {
+                type: "object",
+                properties: {
+                  from: { type: "string", description: "Source relative path" },
+                  to: { type: "string", description: "Destination relative path" },
+                },
+                required: ["from", "to"],
+              },
+            },
+          }
+        );
+      }
     }
     for (const entry of externalTools) {
       defs.push({
@@ -1166,7 +1177,7 @@ export default function App() {
       });
     }
     return defs;
-  }, [settings.agentToolsEnabled, activeProject.rootPath, externalTools]);
+  }, [agentMode, activeProject.rootPath, externalTools]);
 
   const executeToolCall = useCallback(
     async (
@@ -1181,6 +1192,7 @@ export default function App() {
       added?: number;
       removed?: number;
       diffLines?: string[];
+      autoApplied?: boolean;
     }> => {
       let parsed: Record<string, unknown> = {};
       try {
@@ -1212,6 +1224,9 @@ export default function App() {
         return { ok: true, output: JSON.stringify(hits, null, 2) };
       }
       if ((name === "write_file" || name === "edit_file" || name === "move_file") && activeProject.rootPath) {
+        if (agentMode !== "review" && agentMode !== "auto") {
+          return { ok: false, output: `File modifications are disabled in ${agentMode} mode.` };
+        }
         const action: "write" | "edit" | "move" =
           name === "write_file" ? "write" : name === "edit_file" ? "edit" : "move";
         const pathArg =
@@ -1243,18 +1258,21 @@ export default function App() {
             replacement: replacementArg,
             toPath: toArg,
           });
-          const allowed = await requestFileApproval(preview);
-          if (!allowed) {
-            return {
-              ok: false,
-              output: `User denied ${action} on ${preview.relPath}.`,
-              action: preview.action,
-              relPath: preview.relPath,
-              toRelPath: preview.toRelPath,
-              added: preview.added,
-              removed: preview.removed,
-              diffLines: preview.diffLines,
-            };
+          const isAuto = agentMode === "auto";
+          if (!isAuto) {
+            const allowed = await requestFileApproval(preview);
+            if (!allowed) {
+              return {
+                ok: false,
+                output: `User denied ${action} on ${preview.relPath}.`,
+                action: preview.action,
+                relPath: preview.relPath,
+                toRelPath: preview.toRelPath,
+                added: preview.added,
+                removed: preview.removed,
+                diffLines: preview.diffLines,
+              };
+            }
           }
           const applied = await applyWorkspaceChange({
             rootPath: activeProject.rootPath,
@@ -1278,6 +1296,7 @@ export default function App() {
             added: applied.added,
             removed: applied.removed,
             diffLines: applied.diffLines,
+            autoApplied: isAuto,
           };
         } catch (e) {
           return { ok: false, output: String(e) };
@@ -1292,7 +1311,7 @@ export default function App() {
       }
       return { ok: false, output: `Unknown tool: ${name}` };
     },
-    [activeProject.rootPath, externalTools, requestFileApproval]
+    [activeProject.rootPath, externalTools, requestFileApproval, agentMode]
   );
 
   const streamCompletion = async (projectId: string, chatId: string, promptMessages: ChatMessage[]) => {
@@ -1311,8 +1330,17 @@ export default function App() {
     const activeTools = buildActiveTools();
 
     try {
+      const modeHint =
+        agentMode === "plan"
+          ? "\n\nMODE: PLAN. Use read-only tools to inspect the project and return a concise step-by-step plan. Do not modify files."
+          : agentMode === "auto"
+            ? "\n\nMODE: AUTO. Apply needed file edits directly using write_file, edit_file, or move_file inside the project folder, then summarize changes briefly."
+            : agentMode === "review"
+              ? "\n\nMODE: REVIEW. Use workspace tools to inspect and propose edits via write_file, edit_file, or move_file; the user approves each diff."
+              : "";
+      const sysText = `${settings.systemPrompt.trim()}${modeHint}`.trim();
       const apiMessages: Array<Record<string, unknown>> = [
-        ...(settings.systemPrompt.trim() ? [{ role: "system", content: settings.systemPrompt.trim() }] : []),
+        ...(sysText ? [{ role: "system", content: sysText }] : []),
         ...promptMessages.map((m) => ({ role: m.role, content: m.content })),
       ];
 
@@ -1508,6 +1536,7 @@ export default function App() {
             added: outcome.added,
             removed: outcome.removed,
             diffLines: outcome.diffLines,
+            autoApplied: outcome.autoApplied,
           });
           apiMessages.push({
             role: "tool",
@@ -1763,7 +1792,18 @@ export default function App() {
   }, [projects]);
 
   const enabledMcpCount = (settings.mcpServers ?? []).filter((s) => s.enabled && s.command.trim()).length;
-  const activeToolCount = (activeProject.rootPath ? 6 : 0) + externalTools.length;
+  const activeToolCount =
+    agentMode === "ask"
+      ? 0
+      : (activeProject.rootPath ? (agentMode === "plan" ? 3 : 6) : 0) + externalTools.length;
+
+  const setAgentMode = useCallback(
+    (mode: AgentMode) => {
+      updateSettings({ agentMode: mode, agentToolsEnabled: mode !== "ask" });
+      showToast(`Mode: ${AGENT_MODE_META[mode].label} (${AGENT_MODE_META[mode].desc})`);
+    },
+    [updateSettings, showToast]
+  );
 
   const paletteActions = useMemo<PaletteAction[]>(
     () => [
@@ -1809,6 +1849,13 @@ export default function App() {
         group: "Actions",
         run: () => updateSettings({ theme: theme === "dark" ? "light" : "dark" }),
       },
+      ...(Object.keys(AGENT_MODE_META) as AgentMode[]).map((m) => ({
+        id: `act:mode:${m}`,
+        label: `Mode: ${AGENT_MODE_META[m].label}`,
+        desc: AGENT_MODE_META[m].desc,
+        group: "Actions" as const,
+        run: () => setAgentMode(m),
+      })),
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activeProject.name, serverRunning, config.port, selectedModel, fileDrawerOpen, theme, viseCliPath, effectiveConfig, vramTotal, ramTotal, gpuBw, memCtx, engineMeta.label, effectivePort, activeBaseUrl]
@@ -2030,25 +2077,13 @@ export default function App() {
               modelMenuInitialOpen={Boolean(initSnap?.modelMenuOpen)}
               attachments={attachments}
               projectRoot={activeProject.rootPath ?? null}
-              agentToolsEnabled={Boolean(settings.agentToolsEnabled)}
+              agentToolsEnabled={agentMode !== "ask"}
+              agentMode={agentMode}
               activeToolCount={activeToolCount}
               hasExternalMcp={enabledMcpCount > 0}
               paletteOpen={searchOpen}
-              onToggleAgentTools={() => {
-                const next = !settings.agentToolsEnabled;
-                updateSettings({ agentToolsEnabled: next });
-                if (!next) {
-                  showToast("Agent tools disabled");
-                } else if (enabledMcpCount > 0 && externalTools.length === 0) {
-                  showToast(
-                    activeProject.rootPath
-                      ? `Agent tools enabled (6 workspace + loading ${enabledMcpCount} MCP)`
-                      : `Agent tools enabled (loading ${enabledMcpCount} MCP server${enabledMcpCount === 1 ? "" : "s"})`
-                  );
-                } else {
-                  showToast(`Agent tools enabled (${activeToolCount} tools)`);
-                }
-              }}
+              onSelectAgentMode={setAgentMode}
+              onToggleAgentTools={() => setAgentMode(agentMode === "ask" ? "review" : "ask")}
               onSearchProjectFiles={handleSearchProjectFiles}
               onAttachProjectFile={handleAttachProjectFile}
               onSend={handleSend}
