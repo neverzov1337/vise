@@ -4,6 +4,8 @@ src-tauri/target/
 *.gguf
 *.basalt
 *.bin
+*.exe
+/bin/
 *.log
 *.tmp
 .env
